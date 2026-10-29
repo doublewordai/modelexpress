@@ -3,6 +3,7 @@
 
 """Tests for the SGLang ModelExpress adapter and loader entrypoint."""
 
+import logging
 import os
 import sys
 import weakref
@@ -46,6 +47,15 @@ def _device_config(**overrides):
     defaults = dict(device="cpu", gpu_id=0)
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+@pytest.fixture(autouse=True)
+def _restore_worker_logging(monkeypatch):
+    # A worker normally owns its process. Its handlers must not outlive the test.
+    logger = logging.getLogger("modelexpress")
+    monkeypatch.setattr(logger, "handlers", list(logger.handlers))
+    monkeypatch.setattr(logger, "propagate", logger.propagate)
+    monkeypatch.setattr(logger, "level", logger.level)
 
 
 @pytest.fixture(autouse=True)

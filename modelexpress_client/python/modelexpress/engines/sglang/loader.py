@@ -169,6 +169,9 @@ class MxModelLoader:
         device_config: DeviceConfig,
     ) -> nn.Module:
         """Load model weights through the shared ModelExpress strategy chain."""
+        from modelexpress import configure_sglang_logging
+
+        configure_sglang_logging()
         transport = getattr(self.load_config, "modelexpress_transport", "nixl")
         # L0 wraps the dispatcher rather than each transport, so the
         # transfer_engine path -- which never touches the strategy chain -- still
