@@ -928,6 +928,7 @@ version = "0.7.0+dw.snapshot.1"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
+    { name = "cuda-python", marker = "sys_platform == 'linux'" },
     { name = "google-crc32c" },
     { name = "grpcio" },
     { name = "huggingface-hub" },
@@ -967,6 +968,7 @@ vmm = [
 [package.metadata]
 requires-dist = [
     { name = "boto3", specifier = ">=1.35.2" },
+    { name = "cuda-python", marker = "sys_platform == 'linux'", specifier = ">=12.4" },
     { name = "cuda-python", marker = "extra == 'vmm'", specifier = ">=12.4" },
     { name = "google-crc32c", specifier = ">=1.5.0" },
     { name = "grpcio", specifier = ">=1.66.2" },
