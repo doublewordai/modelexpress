@@ -53,6 +53,8 @@ from .adapter import (
     _native_load_config,
     build_vllm_load_context,
     cold_start_expected_workers,
+    cold_start_load_config,
+    validate_cold_start_format,
 )
 from .artifacts import (
     _vllm_health_ready,
@@ -250,6 +252,7 @@ class MxModelLoader(BaseModelLoader):
         """
         load_start = time.perf_counter()
 
+        self._validate_load_policy()
         is_speculative_draft = _is_speculative_draft(vllm_config, model_config)
         if is_speculative_draft and envs.MX_LOAD_STRATEGY_CHAIN == "RL":
             raise ValueError(
@@ -419,8 +422,12 @@ class MxModelLoader(BaseModelLoader):
 
         return model
 
+    def _validate_load_policy(self) -> None:
+        validate_cold_start_format()
+
     def download_model(self, model_config: ModelConfig) -> None:
         """Download the model so it can be loaded immediately."""
+        self._validate_load_policy()
         if envs.MX_LOAD_STRATEGY_CHAIN == "RL":
             logger.info(
                 "RL initial load is selected; leaving weight acquisition to "
@@ -439,24 +446,12 @@ class MxModelLoader(BaseModelLoader):
             )
             return
 
-        import copy
-
-        disk_config = copy.copy(self.load_config)
-        try:
-            disk_config.load_format = "auto"
-        except AttributeError:
-            object.__setattr__(disk_config, "load_format", "auto")
+        disk_config = cold_start_load_config(self.load_config)
         DefaultModelLoader(disk_config).download_model(model_config)
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into an already-initialized model (standalone API)."""
-        import copy
-
-        disk_config = copy.copy(self.load_config)
-        try:
-            disk_config.load_format = "auto"
-        except AttributeError:
-            object.__setattr__(disk_config, "load_format", "auto")
+        disk_config = cold_start_load_config(self.load_config)
         DefaultModelLoader(disk_config).load_weights(model, model_config)
 
     def on_sleep(self, level: int) -> None:
