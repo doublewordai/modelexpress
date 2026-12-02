@@ -67,6 +67,7 @@ Load the matching skill before starting any of these. Each is a `SKILL.md` under
 | Add a gRPC service | `add-grpc-service` |
 | Bump the release version or public-image tags | `bump-version` |
 | Commit sign-off and DCO repair | `dco` |
+| Set up P2P weight loading for inference workers, standalone or under NVIDIA Dynamo | `modelexpress-p2p` |
 
 ## Git Workflow
 
