@@ -580,7 +580,7 @@ class WorkerGrpcServer:
             self._server = None
             self._servicer = None
             self._port = None
-            server.stop(grace)
+            server.stop(grace).wait()
             logger.info("WorkerGrpcServer stopped")
 
     def drain_tensor_reads(self, timeout: float) -> None:

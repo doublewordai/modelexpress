@@ -160,6 +160,25 @@ class PublisherThread:
         self._cleanup()
         logger.info(f"[Worker {self._worker_rank}] Publisher thread stopped")
 
+    def stop_for_checkpoint(self) -> None:
+        """A checkpoint may proceed only once this publisher can no longer run."""
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self._interval + 5)
+            if self._thread.is_alive():
+                raise TimeoutError("ModelExpress publisher is still running")
+        with self._status_lock:
+            if self._mx_source_id is not None:
+                from .. import p2p_pb2
+
+                if not self._update_status(p2p_pb2.SOURCE_STATUS_STALE):
+                    raise RuntimeError("ModelExpress could not withdraw the weight source")
+                self._started = False
+        if self._cleanup_fn is not None and not self._cleaned_up:
+            self._cleanup_fn()
+            self._cleaned_up = True
+        atexit.unregister(self._on_exit)
+
     def _on_exit(self) -> None:
         """Stop the publisher before marking it STALE."""
         self._stop_event.set()

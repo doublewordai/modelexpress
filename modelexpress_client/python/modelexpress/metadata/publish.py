@@ -139,9 +139,9 @@ def publish_metadata_and_ready(
             return mx_source_id
 
         def cleanup_fn() -> None:
+            grpc_server.stop()
             if _worker_servers.get(device_id) is grpc_server:
                 _worker_servers.pop(device_id, None)
-            grpc_server.stop()
     else:
         # Dual-write the legacy `tensors` field alongside `tensor_source`.
         # Server builds predating the `tensor_source` oneof read only

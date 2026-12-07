@@ -310,6 +310,9 @@ def build_sglang_source_identity(model_config: ModelConfig) -> p2p_pb2.SourceIde
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
         model_name=_get_model_name(model_config),
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
+        # Older inference loaders read a manifest without leasing its tensors.
+        # They cannot share a donor that unregisters memory during capture.
+        extra_parameters={"tensor_read_lease": "required"},
         tensor_parallel_size=_get_parallel_size(
             "get_tensor_model_parallel_world_size"
         ),
@@ -397,6 +400,7 @@ def build_sglang_load_context(
             worker_rank=worker_rank,
             server_url=server_url,
         ),
+        mx_server_url=server_url,
         worker_id=uuid.uuid4().hex[:8],
         adapter=adapter,
         accelerator_backend=adapter.accelerator_backend,

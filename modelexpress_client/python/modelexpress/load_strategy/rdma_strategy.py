@@ -97,6 +97,8 @@ class RdmaStrategy(LoadStrategy):
     name = "rdma"
     requires = (EngineAdapter.discover_tensors,)
     requires_tensor_read_lease = False
+    # A live engine has CUDA graphs that reference the storage from boot.
+    reload_in_place = False
 
     def rollback(self, ctx: LoadContext) -> None:
         """Clean up NIXL state from a failed RDMA target attempt."""
@@ -187,6 +189,8 @@ class RdmaStrategy(LoadStrategy):
                 selection_metrics.record_attempt(policy, "metadata_miss")
                 continue
 
+            if self.reload_in_place and (not source_worker.worker_grpc_endpoint or worker_id == ctx.worker_id):
+                continue
             if not self._accelerator_compatible(ctx, source_worker, worker_id):
                 continue
 
@@ -219,7 +223,7 @@ class RdmaStrategy(LoadStrategy):
                     policy,
                     "transfer_retry" if has_next_candidate else "transfer_fallback",
                 )
-                if not has_next_candidate:
+                if self.reload_in_place or not has_next_candidate:
                     raise
 
                 logger.warning(
@@ -522,6 +526,9 @@ class RdmaStrategy(LoadStrategy):
         # phase duration can be read against the policy that picked the peer.
         policy = configured_policy_label()
         try:
+            if self.reload_in_place:
+                self._receive_from_peer(result, ctx, source_worker, mx_source_id, source_worker_id)
+                return result
             with selection_metrics.time_source_attempt_phase(policy, "prepare"):
                 result = ctx.adapter.prepare_rdma_target(result)
                 result = ctx.adapter.before_rdma_receive(result)
@@ -551,7 +558,11 @@ class RdmaStrategy(LoadStrategy):
         receive_start = time.perf_counter()
         policy = configured_policy_label()
         with selection_metrics.time_source_attempt_phase(policy, "register"):
-            register_tensors(result, ctx)
+            if self.reload_in_place:
+                if not register_tensors(result, ctx, reuse_discovered=True):
+                    raise RuntimeError("Cannot register the existing weights for in-place reload")
+            else:
+                register_tensors(result, ctx)
 
         is_p2p = bool(source_worker.worker_grpc_endpoint)
         remote_agent_name = None
@@ -666,7 +677,7 @@ class RdmaStrategy(LoadStrategy):
                             source_tensors=source_tensors,
                             timeout_seconds=_transfer_timeout_seconds(),
                             remote_agent_name=remote_agent_name,
-                            require_exact_match=require_exact_match,
+                            require_exact_match=self.reload_in_place or require_exact_match,
                         )
                 except Exception as e:
                     raise SourceTransferError(f"RDMA receive failed: {e}") from e
