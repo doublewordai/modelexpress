@@ -146,11 +146,11 @@ def _metadata_publication_configured(ctx: LoadContext) -> bool:
 
 
 def register_tensors(
-    result_or_model: LoadResult | nn.Module,
+    result_or_model: LoadResult | nn.Module | None,
     ctx: LoadContext,
     *,
     reuse_discovered: bool = False,
-) -> None:
+) -> bool:
     """Collect model tensors and register them with NIXL.
 
     Failures are logged but do not raise — the worker continues without
@@ -180,16 +180,16 @@ def register_tensors(
             flag is safe even if the caller misuses it.
     """
     if not ctx.p2p_enabled:
-        return
+        return False
     if not _metadata_publication_configured(ctx):
         logger.info(
             f"[Worker {ctx.global_rank}] No MX metadata path configured, "
             "skipping NIXL registration"
         )
-        return
+        return False
     if not is_nixl_available():
         logger.warning(f"[Worker {ctx.global_rank}] NIXL not available, skipping registration")
-        return
+        return False
     if ctx.adapter is None:
         raise RuntimeError("NIXL registration requires an engine adapter")
 
@@ -206,7 +206,7 @@ def register_tensors(
                 logger.info(
                     f"[Worker {ctx.global_rank}] No model available, skipping NIXL registration"
                 )
-                return
+                return False
 
             ctx.tensors = ctx.adapter.discover_tensors(result)
             log_tensor_summary(ctx.tensors, ctx.global_rank, "Registering tensors")
@@ -233,11 +233,13 @@ def register_tensors(
                 logger.debug(f"[Worker {ctx.global_rank}] Registering tensors with NIXL...")
                 ctx.nixl_manager.register_tensors(ctx.tensors)
             logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
+        return bool(ctx.nixl_manager.tensor_descriptors)
     except Exception as e:
         logger.warning(
             f"[Worker {ctx.global_rank}] NIXL registration failed, "
             f"worker will continue without P2P serving: {e}"
         )
+        return False
 
 
 def publish_metadata(ctx: LoadContext) -> None:

@@ -73,8 +73,11 @@ class LoadStrategyChain:
         from .gds_strategy import GdsStrategy
         from .default_strategy import DefaultStrategy
 
+        rdma = RdmaStrategy()
+        if ctx.identity.extra_parameters.get("tensor_read_lease") == "required":
+            rdma.requires_tensor_read_lease = True
         all_strategies: list[LoadStrategy] = [
-            RdmaStrategy(),
+            rdma,
             ServerCacheStrategy(),
             InstantTensorStrategy(),
             ModelStreamerStrategy(),

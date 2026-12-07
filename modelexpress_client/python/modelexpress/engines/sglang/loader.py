@@ -6,19 +6,27 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
+import uuid
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 
 from ... import envs, p2p_pb2
-from ...load_strategy import LoadContext, run_load_strategy_chain
+from ...load_strategy import (
+    LoadContext,
+    drain_tensor_readers,
+    publish_metadata,
+    register_tensors,
+    run_load_strategy_chain,
+)
 from ...load_strategy.base import clear_exception_tracebacks
 from ...load_strategy.context import LoadResult
 from ...metadata.publisher import PublisherThread
 from ...metadata.payload import tensor_source_metadata, worker_tensor_descriptors
-from ...metadata.publish import _heartbeat_threads
+from ...metadata.publish import _heartbeat_threads, _worker_servers
 from ...metrics import enable_metrics
 from ...nixl_transfer import NixlTransferManager
 from ...metrics import metrics as selection_metrics
@@ -58,6 +66,8 @@ class MxModelLoader:
         # prove it came up. No-op unless enabled; never raises.
         enable_metrics()
         self._ctx: LoadContext | None = None
+        self._weights_released = False
+        self._weights_valid = True
 
     def load_model(
         self,
@@ -149,6 +159,86 @@ class MxModelLoader:
             total_time,
         )
         return model.eval()
+
+    def before_weights_release(self, *, content_preserved: bool) -> None:
+        """Quiesce peer reads before a checkpoint or weight unmap."""
+        ctx = self._ctx
+        if ctx is None:
+            return
+        if self._weights_released:
+            self._weights_valid = self._weights_valid and content_preserved
+            return
+        if getattr(self.load_config, "modelexpress_transport", "nixl") != "nixl":
+            raise RuntimeError("SGLang weight release requires ModelExpress NIXL transport")
+        if envs.MX_ARTIFACT_TRANSFER:
+            raise RuntimeError("SGLang weight release cannot checkpoint an artifact publisher")
+
+        drain_tensor_readers(ctx, timeout=envs.MX_TRANSFER_TIMEOUT)
+        publisher = _heartbeat_threads.get(ctx.worker_rank)
+        if publisher is not None:
+            publisher.stop_for_checkpoint()
+            del _heartbeat_threads[ctx.worker_rank]
+        server = _worker_servers.get(ctx.device_id)
+        if server is not None:
+            server.stop()
+            del _worker_servers[ctx.device_id]
+        if ctx.nixl_manager is not None:
+            ctx.nixl_manager.shutdown()
+            ctx.nixl_manager = None
+            _nixl_managers.pop(ctx.device_id, None)
+        ctx.mx_client.close()
+        self._weights_valid = self._weights_valid and content_preserved
+        self._weights_released = True
+
+    def after_weights_resume(
+        self, *, content_preserved: bool, restored: bool = False,
+        worker_host: str | None = None,
+    ) -> None:
+        """Re-register valid weights at the addresses in this process."""
+        ctx = self._ctx
+        if ctx is None or not self._weights_released:
+            return
+        if restored:
+            ctx.worker_id = uuid.uuid4().hex
+            # Each scheduler inherited the source environment. An absent override
+            # uses the worker address resolved inside the destination Pod.
+            if worker_host:
+                os.environ["MX_WORKER_HOST"] = worker_host
+            else:
+                os.environ.pop("MX_WORKER_HOST", None)
+        self._weights_valid = self._weights_valid and content_preserved
+        if self._weights_valid and ctx.tensors:
+            if register_tensors(None, ctx, reuse_discovered=True):
+                _nixl_managers[ctx.device_id] = ctx.nixl_manager
+                publish_metadata(ctx)
+            elif ctx.nixl_manager is not None:
+                ctx.nixl_manager.shutdown()
+                ctx.nixl_manager = None
+        self._weights_released = False
+
+    def reload_model(self, *, model, model_config, device_config) -> None:
+        """Refresh the existing tensor storage from a matching, leased peer."""
+        from ...load_strategy.rdma_strategy import RdmaStrategy
+
+        ctx = self._ctx
+        if ctx is None or not ctx.tensors:
+            raise RuntimeError("In-place reload requires the tensor catalog registered at boot")
+        self.before_weights_release(content_preserved=True)
+        self._weights_valid = False
+        strategy = RdmaStrategy()
+        strategy.requires_tensor_read_lease = True
+        strategy.reload_in_place = True
+        try:
+            strategy.load(LoadResult(value=model, model=model), ctx)
+        except Exception:
+            # A partial receive must stay unpublished. Keep the tensor catalog
+            # so a retry uses the same storage captured by the engine.
+            if ctx.nixl_manager is not None:
+                ctx.nixl_manager.shutdown()
+                ctx.nixl_manager = None
+            raise
+        self._weights_valid = True
+        self.after_weights_resume(content_preserved=True)
 
     def _load_model_via_transfer_engine(
         self,

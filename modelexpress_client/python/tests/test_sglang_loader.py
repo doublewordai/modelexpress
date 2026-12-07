@@ -1112,3 +1112,95 @@ def test_te_find_source_records_the_funnel_on_success(monkeypatch):
         call.args[1]: call.args[2] for call in m.observe_candidates.call_args_list
     }
     assert observed["listed"] == 2
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_checkpoint_quiesces_and_republishes_preserved_weights(monkeypatch, restored):
+    from modelexpress.engines.sglang import loader as mx
+
+    loader = MxModelLoader(_load_config())
+    ctx = build_sglang_load_context(loader.load_config, _model_config(), _device_config())
+    loader._ctx = ctx
+    old_id = ctx.worker_id
+    ctx.tensors = {"weight": torch.tensor([7])}
+    old_manager = ctx.nixl_manager = MagicMock()
+    ctx.mx_client = MagicMock()
+    events = []
+    publisher = MagicMock()
+    publisher.stop_for_checkpoint.side_effect = lambda: events.append("withdraw")
+    monkeypatch.setitem(mx._heartbeat_threads, ctx.worker_rank, publisher)
+    monkeypatch.setitem(mx._nixl_managers, ctx.device_id, old_manager)
+    monkeypatch.setattr(mx, "drain_tensor_readers", lambda *a, **kw: events.append("drain"))
+    old_manager.shutdown.side_effect = lambda: events.append("shutdown")
+    ctx.mx_client.close.side_effect = lambda: events.append("close")
+    monkeypatch.setenv("MX_WORKER_HOST", "source")
+
+    loader.before_weights_release(content_preserved=True)
+    loader.before_weights_release(content_preserved=True)
+    assert events == ["drain", "withdraw", "shutdown", "close"]
+    assert ctx.nixl_manager is None
+    assert ctx.device_id not in mx._nixl_managers
+
+    def register(model, ctx, *, reuse_discovered):
+        assert reuse_discovered and ctx.tensors["weight"].item() == 7
+        ctx.nixl_manager = MagicMock(tensor_descriptors=[object()])
+        events.append("register")
+        return True
+
+    monkeypatch.setattr(mx, "register_tensors", register)
+    monkeypatch.setattr(mx, "publish_metadata", lambda ctx: events.append("publish"))
+    for _ in range(2):
+        loader.after_weights_resume(content_preserved=True, restored=restored, worker_host="destination")
+    assert events[4:] == ["register", "publish"]
+    assert (ctx.worker_id != old_id) == restored
+    assert os.environ["MX_WORKER_HOST"] == ("destination" if restored else "source")
+    assert mx._nixl_managers[ctx.device_id] is ctx.nixl_manager
+
+
+def test_checkpoint_refuses_to_unmap_a_busy_donor(monkeypatch):
+    from modelexpress.engines.sglang import loader as mx
+
+    loader = MxModelLoader(_load_config())
+    loader._ctx = ctx = MagicMock()
+    monkeypatch.setattr(mx, "drain_tensor_readers", MagicMock(side_effect=TimeoutError))
+    with pytest.raises(TimeoutError):
+        loader.before_weights_release(content_preserved=True)
+    ctx.nixl_manager.shutdown.assert_not_called()
+    ctx.mx_client.close.assert_not_called()
+
+
+def test_resume_with_discarded_weights_stays_unpublished(monkeypatch):
+    from modelexpress.engines.sglang import loader as mx
+
+    loader = MxModelLoader(_load_config())
+    loader._ctx = ctx = MagicMock(nixl_manager=None)
+    loader._weights_released = True
+    monkeypatch.setattr(mx, "publish_metadata", MagicMock())
+    monkeypatch.setenv("MX_WORKER_HOST", "source")
+    loader.after_weights_resume(content_preserved=False, restored=True)
+    assert "MX_WORKER_HOST" not in os.environ
+    mx.publish_metadata.assert_not_called()
+
+
+def test_failed_reload_preserves_storage_and_does_not_republish(monkeypatch):
+    from modelexpress.engines.sglang import loader as mx
+    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+
+    loader = MxModelLoader(_load_config())
+    ctx = loader._ctx = build_sglang_load_context(loader.load_config, _model_config(), _device_config())
+    monkeypatch.delitem(mx._heartbeat_threads, ctx.worker_rank, raising=False)
+    monkeypatch.delitem(mx._worker_servers, ctx.device_id, raising=False)
+    model = nn.Linear(2, 2)
+    ctx.tensors = {"weight": model.weight}
+    ptr = model.weight.data_ptr()
+    def fail(strategy, result, context):
+        assert result.model is model and context is ctx
+        assert strategy.reload_in_place and strategy.requires_tensor_read_lease
+        raise RuntimeError("incomplete transfer")
+    monkeypatch.setattr(RdmaStrategy, "load", fail)
+    monkeypatch.setattr(mx, "publish_metadata", MagicMock())
+    with pytest.raises(RuntimeError, match="incomplete transfer"):
+        loader.reload_model(model=model, model_config=ctx.model_config, device_config=_device_config())
+    loader.after_weights_resume(content_preserved=True)
+    assert ctx.tensors["weight"].data_ptr() == ptr
+    mx.publish_metadata.assert_not_called()
