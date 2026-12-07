@@ -493,13 +493,7 @@ class MxModelLoader:
         if ctx is None or not self._weights_released:
             return
         if restored:
-            ctx.worker_id = uuid.uuid4().hex
-            # Each scheduler inherited the source environment. An absent override
-            # uses the worker address resolved inside the destination Pod.
-            if worker_host:
-                os.environ["MX_WORKER_HOST"] = worker_host
-            else:
-                os.environ.pop("MX_WORKER_HOST", None)
+            self._restore_snapshot_endpoint(worker_host)
         self._weights_valid = self._weights_valid and content_preserved
         if self._weights_valid and ctx.tensors:
             if register_tensors(None, ctx, reuse_discovered=True):
@@ -509,6 +503,76 @@ class MxModelLoader:
                 ctx.nixl_manager.shutdown()
                 ctx.nixl_manager = None
         self._weights_released = False
+
+    def _restore_snapshot_endpoint(self, worker_host):
+        ctx = self._ctx
+        ctx.worker_id = uuid.uuid4().hex
+        # Each scheduler inherited the source environment. An absent override
+        # uses the worker address resolved inside the destination Pod.
+        if worker_host:
+            os.environ["MX_WORKER_HOST"] = worker_host
+        else:
+            os.environ.pop("MX_WORKER_HOST", None)
+
+    def can_refill_snapshot(self):
+        return (
+            self._ctx is not None and self._weights_valid and not self._weights_released
+            and getattr(self.load_config, "modelexpress_transport", "nixl") == "nixl"
+            and not envs.MX_ARTIFACT_TRANSFER
+        )
+
+    def refill_snapshot_from_peer(self, model, extents, device, *, restored, worker_host):
+        """Receive into discarded allocations only. The scheduler verifies them before publication."""
+        from ...adapter import StrategyFailed
+        from ...load_strategy.rdma_strategy import RdmaStrategy
+
+        ctx = self._ctx
+        if ctx is None or not self._weights_released:
+            return False
+        if restored:
+            self._restore_snapshot_endpoint(worker_host)
+        # Draft weights share the main publication or have no peer. The full
+        # allocation manifest also covers them when only the main loader reads.
+        if not ctx.tensors or not ctx.p2p_enabled or ctx.p2p_role == "draft":
+            return False
+        bases = [address for address, _ in extents]
+        for tensor in ctx.tensors.values():
+            address = tensor.data_ptr()
+            index = bisect_right(bases, address) - 1
+            if (index < 0 or not tensor.is_contiguous() or tensor.device.index != device
+                    or address + tensor.nbytes > bases[index] + extents[index][1]):
+                return False
+        strategy = RdmaStrategy()
+        strategy.requires_tensor_read_lease = True
+        strategy.reload_in_place = True
+        try:
+            strategy.load(LoadResult(value=model, model=model), ctx)
+            return True
+        except StrategyFailed as exc:
+            if exc.mutated:
+                # A transport error may leave writes outstanding. Never race
+                # them with fallback, publication, or inference.
+                raise
+            return False
+
+    def abort_snapshot_refill(self):
+        # Keep a successful receive registration for publication once all
+        # ranks agree. Drop it if any rank fails verification.
+        ctx = self._ctx
+        if ctx is not None and ctx.nixl_manager is not None:
+            ctx.nixl_manager.shutdown()
+            ctx.nixl_manager = None
+
+    def finish_snapshot_refill(self):
+        if not self._weights_released:
+            raise RuntimeError("Cannot publish a snapshot refill outside a release")
+        self._weights_valid = True
+        if self._ctx.p2p_role == "draft":
+            # The restored main loader owns the publication on this device.
+            self._ctx.shared_nixl_manager = _nixl_managers.get(self._ctx.device_id)
+            self._weights_released = False
+            return
+        self.after_weights_resume(content_preserved=True)
 
     def reload_model(self, *, model, model_config, device_config) -> None:
         """Refresh the existing tensor storage from a matching, leased peer."""

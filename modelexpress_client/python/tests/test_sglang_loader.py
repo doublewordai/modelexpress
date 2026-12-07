@@ -1817,6 +1817,33 @@ def test_resume_with_discarded_weights_stays_unpublished(monkeypatch):
     mx.publish_metadata.assert_not_called()
 
 
+@pytest.mark.parametrize("mutated", [False, True])
+def test_snapshot_peer_failure_stays_unpublished(monkeypatch, mutated):
+    from modelexpress.adapter import StrategyFailed
+    from modelexpress.engines.sglang import loader as mx
+    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+
+    loader = MxModelLoader(_load_config())
+    tensor = MagicMock(nbytes=8, device=torch.device("cuda:0"))
+    tensor.data_ptr.return_value = 4096
+    loader._ctx = ctx = MagicMock(tensors={"w": tensor}, p2p_role="main", p2p_enabled=True)
+    loader._weights_released = True
+    loader._weights_valid = False
+    old_id = ctx.worker_id
+    monkeypatch.setattr(mx, "publish_metadata", MagicMock())
+    monkeypatch.setattr(RdmaStrategy, "load", MagicMock(side_effect=StrategyFailed("peer gone", mutated=mutated)))
+    args = (None, [(4096, 8)], 0)
+    kwargs = dict(restored=True, worker_host="destination")
+    if mutated:
+        with pytest.raises(StrategyFailed, match="peer gone"):
+            loader.refill_snapshot_from_peer(*args, **kwargs)
+    else:
+        assert not loader.refill_snapshot_from_peer(*args, **kwargs)
+    assert ctx.worker_id != old_id
+    assert not loader._weights_valid
+    mx.publish_metadata.assert_not_called()
+
+
 def test_failed_reload_preserves_storage_and_does_not_republish(monkeypatch):
     from modelexpress.engines.sglang import loader as mx
     from modelexpress.load_strategy.rdma_strategy import RdmaStrategy

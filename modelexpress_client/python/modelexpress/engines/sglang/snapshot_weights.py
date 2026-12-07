@@ -1,0 +1,120 @@
+"""Durable, content-addressed backing for the allocations in one paused CUDA rank."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+_CHUNK_BYTES = 16 << 20
+
+
+def is_store_mount(root):
+    """Recognise an exact Linux mount, including a PVC bind on the root filesystem."""
+    if root == "/" or os.path.realpath(root) != root:
+        return False
+    encoded = os.fsencode(root)
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            path = line.split(b" ", 5)[4]
+            path = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), path)
+            if path == encoded:
+                filesystem = line.split(b" - ", 1)[1].split(b" ", 1)[0]
+                return filesystem not in (b"tmpfs", b"ramfs", b"overlay")
+    return False
+
+
+class _CudaBytes:
+    def __init__(self, address, size):
+        self.__cuda_array_interface__ = {
+            "shape": (size,),
+            "typestr": "|u1",
+            "data": (address, False),
+            "version": 3,
+        }
+
+
+def _allocation(address, size, device):
+    return torch.as_tensor(
+        _CudaBytes(address, size), device=torch.device("cuda", device)
+    )
+
+
+def _verified_chunk(path, size, digest):
+    with path.open("rb") as stream:
+        data = stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Damaged snapshot weight chunk {path.name}")
+    return data
+
+
+def _store_chunk(root, data):
+    digest = hashlib.sha256(data).hexdigest()
+    path = root / digest
+    if path.exists():
+        _verified_chunk(path, len(data), digest)
+    else:
+        with tempfile.NamedTemporaryFile(dir=root) as tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                _verified_chunk(path, len(data), digest)
+    return digest
+
+
+@dataclass(frozen=True)
+class SnapshotWeights:
+    root: Path
+    extents: tuple
+    digests: tuple
+
+    @classmethod
+    def save(cls, root, extents, device):
+        root = Path(root)
+        if not root.is_absolute() or not root.is_dir() or not extents:
+            raise ValueError(
+                "Snapshot weights require a mounted absolute store and live extents"
+            )
+        digests = []
+        for address, size in extents:
+            region = _allocation(address, size, device)
+            digests.append(
+                tuple(
+                    _store_chunk(root, memoryview(chunk.cpu().numpy()))
+                    for chunk in region.split(_CHUNK_BYTES)
+                )
+            )
+        directory = os.open(root, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return cls(root, tuple(extents), tuple(digests))
+
+    def validate_extents(self, extents):
+        if tuple(extents) != self.extents:
+            raise RuntimeError("Weight allocation layout changed since capture")
+
+    def refill(self, extents, device, *, from_peer=False):
+        self.validate_extents(extents)
+        for (address, size), digests in zip(self.extents, self.digests, strict=True):
+            region = _allocation(address, size, device)
+            for chunk, digest in zip(region.split(_CHUNK_BYTES), digests, strict=True):
+                if (
+                    from_peer
+                    and hashlib.sha256(memoryview(chunk.cpu().numpy())).hexdigest()
+                    == digest
+                ):
+                    continue
+                data = bytearray(
+                    _verified_chunk(self.root / digest, chunk.numel(), digest)
+                )
+                chunk.copy_(torch.frombuffer(data, dtype=torch.uint8))
