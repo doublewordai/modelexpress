@@ -1507,7 +1507,23 @@ On-cluster (8×B200 nodes, InfiniBand RDMA; vLLM `--load-format modelexpress`, T
 
 NVFP4 MoE models (known case: Kimi-K2.5-NVFP4) previously produced corrupted inference after RDMA transfer despite all registered tensor bytes matching. This is a specific instance of a broader class of bugs: post-processing stashes computed state on non-Module objects (e.g. `FusedMoEQuantConfig.a1_gscale = 1/activation_scale` on the quant method), which is invisible to `named_parameters()`/`named_buffers()`. On the target those values are computed from dummy weights before RDMA, and RDMA only overwrites the registered tensors, so the stashed values stay wrong. The fix (`adopt_hidden_tensors()`) recursively scans module attributes for orphaned accelerator tensors (via `is_accel_tensor()`) and registers them as non-persistent buffers so they are included in the RDMA manifest. Verified correct on vLLM v0.17.1 and v0.19.0 with Kimi-K2.5-NVFP4 and on DeepSeek-V3 (MLA + FP8).
 
+Before preparing the target, `RdmaStrategy` checks that the source manifest's `agent_name` and `metadata_endpoint` match the discovery metadata. An agent can be recreated under the same `worker_id` during vLLM level-1 sleep/wake. A connection identity mismatch logs both values, records an `identity_mismatch` source attempt, and skips that candidate before model preparation or transfer.
+
 During transfer, `ManifestMismatchError` is raised if source and target tensor names or sizes don't match (a likely symptom of a rolling update where pods run different image versions). The receive path converts it, like any receive failure, into a `SourceTransferError`. Before trying the next ranked source, `RdmaStrategy` clears its NIXL state and uses the engine adapter to replace a possibly mutated model with a fresh instance. If the final transfer fails after mutation, the outer strategy chain performs the same cleanup before falling through to the next strategy.
+
+A timed-out model READ retains its requests, prepared descriptors, destination
+tensors and source lease until completion or confirmed non-submission permits
+release. `PROC` and unknown request states block receiver teardown and fallback.
+NIXL 0.10.1 latches `ERR`, so it cannot subsequently report `DONE`; an aggregate
+error can coexist with unfinished UCX writes. Status queries can also raise a
+backend exception instead of returning `ERR`, which blocks cleanup as well.
+An errored READ deliberately keeps its resources until process exit and aborts
+loading. It does not rely on an
+`atexit` retry or on `release_xfer_handle()` to establish that writes have stopped.
+Completed requests follow the normal recovery path; failure to release their
+source lease is logged and does not block local cleanup. Only the lease owned by
+the pending READ is retained. This adds no cancellation or wait period and does
+not change the separate refit or artifact paths.
 
 After loading by any strategy, the worker starts a `PublisherThread` that owns initial publication retry and then periodically sends `UpdateStatus(READY)` to keep `updated_at` fresh. On clean shutdown, the publisher sends `UpdateStatus(STALE)` via an `atexit` handler. Metadata publish failures are logged and retried in the publisher thread instead of crashing the worker.
 

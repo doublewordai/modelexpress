@@ -50,6 +50,10 @@ MAX_SOURCE_RETRIES = 3
 MAX_DRAFT_SOURCE_METADATA_LOOKUPS = 10
 
 
+class _ManifestIdentityMismatchError(RuntimeError):
+    """The manifest and discovery describe different source connections."""
+
+
 def _matches_draft_namespace(ctx: LoadContext, name: str) -> bool:
     namespace = ctx.draft_tensor_namespace
     if not name.startswith(namespace):
@@ -290,7 +294,12 @@ class RdmaStrategy(LoadStrategy):
                     f"Trying next candidate."
                 )
                 selection_metrics.record_metadata_failure(policy)
-                selection_metrics.record_attempt(policy, "metadata_miss")
+                selection_metrics.record_attempt(
+                    policy,
+                    "identity_mismatch"
+                    if isinstance(e, _ManifestIdentityMismatchError)
+                    else "metadata_miss",
+                )
                 continue
 
             if source_worker is None:
@@ -647,20 +656,27 @@ class RdmaStrategy(LoadStrategy):
         from ..metadata.worker_server import fetch_tensor_manifest
 
         manifest_start = time.perf_counter()
-        tensor_protos, manifest_bytes = fetch_tensor_manifest(
+        manifest = fetch_tensor_manifest(
             endpoint=source_worker.worker_grpc_endpoint,
             mx_source_id=mx_source_id,
             worker_id=worker_id,
         )
+        for field in ("agent_name", "metadata_endpoint"):
+            if getattr(manifest, field) != getattr(source_worker, field):
+                raise _ManifestIdentityMismatchError(
+                    f"Tensor manifest {field} mismatch: "
+                    f"manifest={getattr(manifest, field)!r} "
+                    f"discovery={getattr(source_worker, field)!r}"
+                )
         # Store the validated descriptors on the metadata object so the
         # transfer can reuse them without a second manifest RPC.
         source_worker.tensor_source.ClearField("tensors")
-        source_worker.tensor_source.tensors.extend(tensor_protos)
+        source_worker.tensor_source.tensors.extend(manifest.tensors)
         manifest_time = time.perf_counter() - manifest_start
         logger.info(
             f"[Worker {ctx.global_rank}] [TIMING] P2P tensor manifest: "
-            f"{manifest_time:.3f}s ({len(tensor_protos)} tensors, "
-            f"{manifest_bytes} bytes)"
+            f"{manifest_time:.3f}s ({len(manifest.tensors)} tensors, "
+            f"{manifest.ByteSize()} bytes)"
         )
 
     @staticmethod
@@ -914,6 +930,7 @@ class RdmaStrategy(LoadStrategy):
                             destination_tensors=(
                                 ctx.tensors if _is_draft_pass(ctx) else None
                             ),
+                            release_source=tensor_read.close if tensor_read is not None else None,
                         )
                 except Exception as e:
                     raise SourceTransferError(f"RDMA receive failed: {e}") from e
@@ -936,7 +953,8 @@ class RdmaStrategy(LoadStrategy):
                 # process exit: the engine process is torn down without running atexit
                 # hooks, and in P2P only the reader holds a record of the peer to
                 # invalidate. None means acquisition failed with nothing to release.
-                if remote_agent_name is not None and ctx.nixl_manager is not None:
+                pending = getattr(ctx.nixl_manager, "receive_cleanup_pending", False) is True
+                if remote_agent_name is not None and ctx.nixl_manager is not None and not pending:
                     # Release is best-effort. Raising from a finally: replaces the
                     # exception that is unwinding through it, so a failure here
                     # would report itself as the reason the transfer failed and
@@ -954,7 +972,10 @@ class RdmaStrategy(LoadStrategy):
                             exc_info=True,
                         )
         finally:
-            if tensor_read is not None:
+            if tensor_read is not None and (
+                ctx.nixl_manager is None
+                or not ctx.nixl_manager.retains_source_read(tensor_read.close)
+            ):
                 tensor_read.close()
 
         total_time = time.perf_counter() - receive_start

@@ -68,18 +68,9 @@ def _stub_accelerator_backend_selection(monkeypatch, mock_accelerator_backend_cl
     )
 
 
-def test_sglang_adapter_builds_identity_from_sglang_configs():
+def test_sglang_adapter_builds_identity_from_sglang_configs(sglang_parallel):
     adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
-
-    with patch(
-        "modelexpress.engines.sglang.adapter._get_parallel_size",
-        side_effect=lambda name: {
-            "get_tensor_model_parallel_world_size": 8,
-            "get_pipeline_model_parallel_world_size": 2,
-            "get_moe_expert_parallel_world_size": 4,
-        }[name],
-    ):
-        identity = adapter.build_identity()
+    identity = adapter.build_identity()
 
     assert identity.model_name == "deepseek-ai/DeepSeek-V3"
     assert identity.backend_framework == p2p_pb2.BACKEND_FRAMEWORK_SGLANG
@@ -116,6 +107,10 @@ def sglang_parallel(request, monkeypatch):
         tp_size=8,
         pp_size=2,
         moe_ep_size=4,
+        attn_tp_size=8,
+        attn_cp_size=1,
+        attn_dp_size=1,
+        moe_dense_tp_size=None,
         world_group=SimpleNamespace(local_rank=3),
     )
     sglang_mod = ModuleType("sglang")
@@ -147,15 +142,49 @@ def sglang_parallel(request, monkeypatch):
             "get_world_group",
         ):
             setattr(distributed_mod, name, getattr(parallel_state_mod, name))
+        parallel_state_mod.get_attn_tensor_model_parallel_world_size = lambda: parallel.attn_tp_size
+        parallel_state_mod.get_attn_context_model_parallel_world_size = lambda: parallel.attn_cp_size
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
+        args = ModuleType("sglang.srt.server_args")
+        args.get_global_server_args = lambda: parallel
+        monkeypatch.setitem(sys.modules, "sglang.srt.server_args", args)
+        dp = ModuleType("sglang.srt.layers.dp_attention")
+        dp.get_attention_dp_size = lambda: parallel.attn_dp_size
+        monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp)
     else:
         context_mod = ModuleType("sglang.srt.runtime_context")
         context_mod.get_parallel = lambda: parallel
+        context_mod.get_server_args = lambda: parallel
         monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context_mod)
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 17)
     return parallel
+
+
+def test_sglang_source_identity_separates_weight_layouts(sglang_parallel):
+    from modelexpress.metadata.source_id import compute_mx_source_id
+
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+
+    def source_id(tp, cp, dp, dense=None):
+        sglang_parallel.attn_tp_size = tp
+        sglang_parallel.attn_cp_size = cp
+        sglang_parallel.attn_dp_size = dp
+        sglang_parallel.moe_dense_tp_size = dense
+        identity = adapter.build_identity()
+        assert identity.extra_parameters["tensor_read_lease"] == "required"
+        return compute_mx_source_id(identity)
+
+    assert source_id(8, 1, 1) == source_id(8, 1, 1, 8)
+    assert len({
+        source_id(8, 1, 1),
+        source_id(4, 2, 1),
+        source_id(4, 1, 2),
+        source_id(4, 1, 2, 1),
+    }) == 4
+    with pytest.raises(ValueError, match="layout"):
+        source_id(4, 1, 1)
 
 
 def test_sglang_context_separates_worker_rank_from_global_rank(sglang_parallel):
@@ -209,6 +238,7 @@ def test_sglang_parallel_state_is_read_for_each_load(sglang_parallel):
 
     sglang_parallel.tp_rank = 1
     sglang_parallel.tp_size = 2
+    sglang_parallel.attn_tp_size = 2
 
     assert adapter.get_worker_rank() == 3
     assert adapter.build_identity().tensor_parallel_size == 2
@@ -305,6 +335,40 @@ def test_collect_sglang_tensors_includes_named_buffers(
 
     assert "weight" in tensors
     assert "w_kc" in tensors
+
+
+@pytest.mark.parametrize("is_draft_model", [False, True])
+def test_sglang_discovery_keeps_humming_stream_k_locks_local(
+    mock_accelerator_backend_cls, is_draft_model,
+):
+    adapter = SglangAdapter(
+        _load_config(), _model_config(is_draft_model=is_draft_model), _device_config()
+    )
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+
+    def make_model(lock_value: int) -> nn.Module:
+        model = nn.Module()
+        model.experts = nn.Module()
+        model.experts.humming_metas = {"w13": object(), "w2": object()}
+        model.experts.weight = nn.Parameter(torch.ones(4))
+        locks = torch.full((1024,), lock_value, dtype=torch.int32)
+        model.experts.register_buffer("locks", locks)
+        model.experts.register_buffer("lock_view", locks[1:])
+        model.experts.register_buffer("weight_scale", torch.ones(4))
+        model.other = nn.Module()
+        model.other.register_buffer("locks", torch.zeros_like(locks))
+        return model
+
+    donor = make_model(-2)
+    receiver = make_model(0)
+    donor_catalog = adapter.discover_tensors(SimpleNamespace(model=donor))
+    receiver_catalog = adapter.discover_tensors(SimpleNamespace(model=receiver))
+
+    assert set(donor_catalog) == set(receiver_catalog) == {
+        "experts.weight", "experts.weight_scale", "other.locks",
+    }
+    assert torch.all(donor.experts.locks == -2)
+    assert torch.all(receiver.experts.locks == 0)
 
 
 def test_capture_then_collect_registers_bare_tensor_assign(

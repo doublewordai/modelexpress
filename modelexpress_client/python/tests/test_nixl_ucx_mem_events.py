@@ -81,3 +81,47 @@ class TestUcxMemEventsOptIn:
         mgr.initialize()
 
         assert os.environ["UCX_MEM_EVENTS"] == "y"
+
+
+@pytest.mark.parametrize(
+    "backend,devices,configured,expected",
+    [
+        ("UCX", [], None, "^ib"),
+        ("UCX", ["mlx5_0"], None, None),
+        ("UCX", None, None, None),
+        ("UCX", [], "all", "all"),
+        ("LIBFABRIC", [], None, None),
+    ],
+)
+@pytest.mark.parametrize("fail", [False, True])
+def test_ib_module_during_agent_creation(
+    monkeypatch, fake_nixl, backend, devices, configured, expected, fail
+):
+    if configured is None:
+        monkeypatch.delenv("UCX_MODULES", raising=False)
+    else:
+        monkeypatch.setenv("UCX_MODULES", configured)
+
+    def list_devices(path):
+        assert path == "/sys/class/infiniband"
+        if devices is None:
+            raise PermissionError
+        return devices
+
+    def create_agent(*args):
+        assert os.environ.get("UCX_MODULES") == expected
+        if fail:
+            raise RuntimeError("agent unavailable")
+        return MagicMock()
+
+    mgr = _manager(monkeypatch, backend)
+    monkeypatch.setattr(nixl_transfer.ucx_utils, "apply_nic_pin_for_device", lambda _: None)
+    monkeypatch.setattr(nixl_transfer.ucx_utils, "os", MagicMock(listdir=list_devices))
+    monkeypatch.setattr(nixl_transfer, "NixlAgent", create_agent)
+    if fail:
+        with pytest.raises(RuntimeError, match="agent unavailable"):
+            mgr.initialize()
+    else:
+        mgr.initialize()
+        mgr.shutdown()
+    assert os.environ.get("UCX_MODULES") == configured

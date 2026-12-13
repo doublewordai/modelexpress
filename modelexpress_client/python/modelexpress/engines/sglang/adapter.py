@@ -154,6 +154,7 @@ class SglangAdapter(EngineAdapter):
         tensors = collect_module_tensors(
             result.model,
             self.accelerator_backend,
+            preserve_local=_humming_runtime_locks(result.model),
             include_host_parameters=self.discovers_host_parameters(),
         )
         if is_sglang_draft_model(self.model_config):
@@ -419,12 +420,23 @@ class SglangAdapter(EngineAdapter):
         return result
 
     def _model_streamer_distributed_enabled(self) -> bool:
-        tp_size = int(getattr(self.build_identity(), "tensor_parallel_size", 1) or 1)
+        tp_size = _get_parallel_size("get_tensor_model_parallel_world_size")
         return (
             tp_size > 1
             and self.is_cuda_alike()
             and envs.MX_MS_DISTRIBUTED
         )
+
+
+def _humming_runtime_locks(model: torch.nn.Module) -> Iterator[torch.Tensor]:
+    """Find Stream-K barriers owned by layers prepared by Humming."""
+    for layer in model.modules():
+        if not getattr(layer, "humming_metas", None):
+            continue
+        for name, buffer in layer.named_buffers(recurse=False):
+            if name == "locks":
+                yield buffer
+                break
 
 
 def _set_load_config_attr(obj, name: str, value) -> None:
@@ -482,6 +494,7 @@ def build_sglang_source_identity(model_config: ModelConfig) -> p2p_pb2.SourceIde
     except Exception:
         mx_version = "0.0.0"
 
+    tp_size = _get_parallel_size("get_tensor_model_parallel_world_size")
     return p2p_pb2.SourceIdentity(
         mx_version=mx_version,
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
@@ -489,10 +502,11 @@ def build_sglang_source_identity(model_config: ModelConfig) -> p2p_pb2.SourceIde
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_SGLANG,
         # Older inference loaders read a manifest without leasing its tensors.
         # They cannot share a donor that unregisters memory during capture.
-        extra_parameters={"tensor_read_lease": "required"},
-        tensor_parallel_size=_get_parallel_size(
-            "get_tensor_model_parallel_world_size"
-        ),
+        extra_parameters={
+            "tensor_read_lease": "required",
+            **_weight_layout(tp_size),
+        },
+        tensor_parallel_size=tp_size,
         pipeline_parallel_size=_get_parallel_size(
             "get_pipeline_model_parallel_world_size"
         ),
@@ -558,6 +572,43 @@ def _get_parallel_size(name: str) -> int:
     from sglang.srt.distributed import parallel_state
 
     return int(getattr(parallel_state, name)())
+
+
+def _weight_layout(tp_size: int) -> dict[str, str]:
+    """Match attention and dense shards even when total TP is identical."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        # A standalone loader has no parallel context or sharded weights.
+        if tp_size != 1:
+            raise ValueError("Cannot resolve a distributed SGLang weight layout")
+        return {}
+
+    parallel = _get_sglang_parallel_context()
+    if parallel is None:
+        from sglang.srt.distributed import parallel_state
+        from sglang.srt.layers.dp_attention import get_attention_dp_size
+        from sglang.srt.server_args import get_global_server_args
+
+        tp = parallel_state.get_attn_tensor_model_parallel_world_size()
+        cp = parallel_state.get_attn_context_model_parallel_world_size()
+        dp = get_attention_dp_size()
+        args = get_global_server_args()
+    else:
+        from sglang.srt.runtime_context import get_server_args
+
+        tp, cp, dp = parallel.attn_tp_size, parallel.attn_cp_size, parallel.attn_dp_size
+        args = get_server_args()
+
+    dense = args.moe_dense_tp_size
+    if dense is None:
+        dense = tp_size
+    if min(tp, cp, dp, dense) < 1 or tp * cp * dp != tp_size or tp_size % dense:
+        raise ValueError("Inconsistent SGLang weight layout")
+    return {
+        "attention_tp_size": str(tp),
+        "attention_cp_size": str(cp),
+        "attention_dp_size": str(dp),
+        "dense_mlp_tp_size": str(dense),
+    }
 
 
 def _get_sglang_worker_rank(load_config: LoadConfig) -> int:
