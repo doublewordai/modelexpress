@@ -268,11 +268,16 @@ def test_native_vllm_parser_preserves_config_precedence_and_cache_hash(
         "from_cli_args",
         classmethod(inspect.unwrap(engine_cls.from_cli_args.__func__)),
     )
+    if hasattr(load_module.LoadConfig, "compute_hash"):
+        hash_config = load_module.LoadConfig.compute_hash
+    else:
+        from vllm.config.utils import hash_config
+
     before_hash = []
 
     def create_without_loading_a_model(self, *args, **kwargs):
         load_config = self.create_load_config()
-        before_hash.append(load_module.LoadConfig(load_format="modelexpress").compute_hash())
+        before_hash.append(hash_config(load_module.LoadConfig(load_format="modelexpress")))
         return SimpleNamespace(load_config=load_config, additional_config={})
 
     monkeypatch.setattr(
@@ -296,7 +301,7 @@ def test_native_vllm_parser_preserves_config_precedence_and_cache_hash(
     worker_load_config = pickle.loads(pickle.dumps(config.load_config))
     if expected_port is None:
         assert "modelexpress_artifact_ready_url" not in (worker_load_config.model_loader_extra_config or {})
-        assert worker_load_config.compute_hash() == before_hash[0]
+        assert hash_config(worker_load_config) == before_hash[0]
         return
     assert worker_load_config.model_loader_extra_config["modelexpress_artifact_ready_url"] == (
         f"http://127.0.0.1:{expected_port}/health"
@@ -309,7 +314,7 @@ def test_native_vllm_parser_preserves_config_precedence_and_cache_hash(
     assert vllm_artifacts._vllm_health_url(ctx) == (
         f"http://{expected_host}:{expected_port}/health"
     )
-    assert worker_load_config.compute_hash() == before_hash[0]
+    assert hash_config(worker_load_config) == before_hash[0]
     from modelexpress.engines.vllm.adapter import _native_load_config
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 

@@ -1885,6 +1885,32 @@ def test_indexer_replay_scopes_mtp_completeness_validation(monkeypatch, has_draf
     assert enabled == [True]
 
 
+def _split_indexer(deepseek, prefix, layout):
+    """Build the checkpoint parameters that newer vLLM fuses after loading."""
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if layout == "block":
+        from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+        quant = Fp8Config(weight_block_size=[128, 128])
+    else:
+        from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+        fp8 = {"dtype": "fp8_e4m3", "qscheme": "per_channel"}
+        quant = QuarkConfig({
+            "global_quant_config": {
+                "weight": fp8 | {"is_dynamic": False},
+                "input_tensors": fp8 | {"is_dynamic": True},
+            },
+            "layer_type_quant_config": {},
+            "exclude": [],
+        })
+    indexer = torch.nn.Module()
+    indexer.head_dim, indexer.n_head = 128, 4
+    indexer.process_weights_after_loading = lambda: deepseek.fuse_indexer_wk_weights_proj(indexer)
+    with set_default_torch_dtype(torch.bfloat16):
+        deepseek.init_indexer_wk_weights_proj(indexer, 128, quant, prefix)
+    return indexer
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires real vLLM and CUDA")
 @pytest.mark.parametrize("scale_first", [False, True])
 @pytest.mark.parametrize("scale_layout", ["per_channel", "block"])
@@ -1903,42 +1929,63 @@ def test_fp8_indexer_replay_preserves_vllm_fused_projection(monkeypatch, scale_f
         monkeypatch.setattr(deepseek, "is_pp_missing_parameter", lambda name, model: False)
     monkeypatch.setattr(deepseek, "fused_moe_make_expert_params_mapping", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek, "get_spec_layer_idx_from_weight_name", lambda config, name: None)
-    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
-        projection = MergedColumnParallelLinear(
-            128, [128, 4], bias=False, params_dtype=torch.bfloat16, disable_tp=True,
-        )
-        projection.weight.data.fill_(-3)
+    config = VllmConfig()
+    with set_current_vllm_config(config), torch.device("cuda"):
         prefix = "layers.0.self_attn.indexer"
         fused_name = f"{prefix}.wk_weights_proj.weight"
+        split = hasattr(deepseek, "init_indexer_wk_weights_proj")
+        if split:
+            from vllm.distributed import parallel_state
+
+            group = SimpleNamespace(rank_in_group=0, world_size=1)
+            monkeypatch.setattr(parallel_state, "_TP", group)
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            indexer = _split_indexer(deepseek, prefix, scale_layout)
+            projection = indexer.wk_weights_proj
+            params = list(indexer.named_parameters(prefix=prefix))
+        else:
+            projection = MergedColumnParallelLinear(
+                128, [128, 4], bias=False, params_dtype=torch.bfloat16, disable_tp=True,
+            )
+            params = [(fused_name, projection.weight)]
+        projection.weight.data.fill_(-3)
         snapshots = []
         model = SimpleNamespace(
             use_mha=False,
             config=SimpleNamespace(n_routed_experts=1, n_shared_experts=0),
             is_fused_shared_expert_enabled=False,
+            fused_shared_expert_layers=set(),
             num_redundant_experts=0,
-            named_parameters=lambda: [(fused_name, projection.weight)],
+            named_parameters=lambda: params,
         )
 
         def load_weights(items):
             """Exercise vLLM's model loader and capture each resulting fused tensor."""
             loaded = deepseek.DeepseekV2Model.load_weights(model, items)
-            assert fused_name in loaded
+            if split:
+                assert {name for name, _ in weights} <= loaded
+            else:
+                assert fused_name in loaded
             snapshots.append(projection.weight.detach().clone())
 
         model.load_weights = load_weights
         weight = (torch.arange(128 * 128).reshape(128, 128) % 8).to(torch.float8_e4m3fn)
         scale = torch.full((128,) if scale_layout == "per_channel" else (1, 1), 2.0)
         expected = (weight.float() * 2).to(torch.bfloat16)
-        weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.weight_scale_inv", scale)]
+        scale_name = "weight_scale" if split and scale_layout == "per_channel" else "weight_scale_inv"
+        weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.{scale_name}", scale)]
         if scale_first:
             weights.reverse()
         adapter = object.__new__(VllmAdapter)
         adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
 
         assert len(snapshots) == 2
-        torch.testing.assert_close(snapshots[0][:128], expected)
-        torch.testing.assert_close(snapshots[0][128:], torch.full((4, 128), -3, dtype=torch.bfloat16))
-        torch.testing.assert_close(snapshots[1], snapshots[0])
+        assert torch.equal(snapshots[1].view(torch.uint8), snapshots[0].view(torch.uint8))
+        if split:
+            indexer.wk.quant_method.process_weights_after_loading(indexer.wk)
+            indexer.process_weights_after_loading()
+        torch.testing.assert_close(projection.weight[:128], expected)
+        torch.testing.assert_close(projection.weight[128:], torch.full((4, 128), -3, dtype=torch.bfloat16))
         assert not getattr(model, "_pending_indexer_wk_fp8", {})
 
 
