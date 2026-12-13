@@ -215,6 +215,14 @@ def _nic_pci_bdf(nic_name: str) -> str | None:
     return os.path.basename(target.rstrip("/"))
 
 
+def no_ib_devices() -> bool:
+    """Only exclude IB when the kernel reports an empty device class."""
+    try:
+        return not os.listdir("/sys/class/infiniband")
+    except OSError:
+        return False
+
+
 def _nic_has_accessible_verbs_device(nic_name: str) -> bool:
     """Return whether the NIC has a verbs device exposed in this container."""
     verbs_dir = f"/sys/class/infiniband/{nic_name}/device/infiniband_verbs"

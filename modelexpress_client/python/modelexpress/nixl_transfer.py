@@ -334,7 +334,16 @@ class NixlTransferManager:
                 "invalidation)"
             )
 
+        # On hosts without verbs devices, loading UCX's unused IB module
+        # can mix the wheel's libnl-route with the system copy at exit.
+        skip_ib = (
+            self._backend == "UCX"
+            and not envs.is_set("UCX_MODULES")
+            and ucx_utils.no_ib_devices()
+        )
         try:
+            if skip_ib:
+                os.environ["UCX_MODULES"] = "^ib"
             if self._listen_port is not None and nixl_agent_config:
                 config = nixl_agent_config(
                     backends=self._backends,
@@ -353,6 +362,8 @@ class NixlTransferManager:
                 f"{self._device_id} (backend={self._backend})"
             )
         finally:
+            if skip_ib:
+                os.environ.pop("UCX_MODULES", None)
             if saved_ucx_tls is not None:
                 os.environ["UCX_TLS"] = saved_ucx_tls
             elif envs.is_set("UCX_TLS"):
