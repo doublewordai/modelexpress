@@ -83,9 +83,14 @@ class LoadStrategyChain:
         from .. import envs
         from ..plugins import get_plugin, initialize_plugins, validate_plugin_names
 
+        if envs.MX_LOAD_STRATEGY_CHAIN == "RDMA_ONLY" and envs.MX_LOAD_PLUGIN:
+            raise ValueError("RDMA_ONLY does not allow MX_LOAD_PLUGIN")
         rdma = RdmaStrategy()
         if ctx.identity.extra_parameters.get("tensor_read_lease") == "required":
             rdma.requires_tensor_read_lease = True
+        if envs.MX_LOAD_STRATEGY_CHAIN == "RDMA_ONLY":
+            return execute_load_strategies(model, ctx, [rdma])
+
         all_strategies: list[LoadStrategy] = [
             rdma,
             ServerCacheStrategy(),
@@ -458,13 +463,13 @@ def run_load_strategy_chain(model: nn.Module, ctx: LoadContext) -> nn.Module:
     from .. import envs
 
     chain = envs.MX_LOAD_STRATEGY_CHAIN
-    if chain == "INFERENCE":
+    if chain in ("INFERENCE", "RDMA_ONLY"):
         return LoadStrategyChain.run(model, ctx)
     if chain == "RL":
         from modelexpress_rl.inference.load_strategy import RLLoadStrategyChain
 
         return RLLoadStrategyChain.run(model, ctx)
     raise ValueError(
-        "MX_LOAD_STRATEGY_CHAIN must be 'INFERENCE' or 'RL', "
+        "MX_LOAD_STRATEGY_CHAIN must be 'INFERENCE', 'RDMA_ONLY' or 'RL', "
         f"got {chain!r}"
     )

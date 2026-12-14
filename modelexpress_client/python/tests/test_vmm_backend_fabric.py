@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA-driver boundary tests for VMM FABRIC allocation selection."""
+"""CUDA-driver boundary tests for VMM allocation capabilities."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -72,6 +72,29 @@ def test_unsupported_device_skips_fabric_allocations(driver, caplog, monkeypatch
         for call in driver.cuMemCreate.call_args_list
     ] == [0, 0]
     assert "MNNVL cuda_ipc peer-to-peer will NOT be available" in caplog.text
+
+
+@pytest.mark.parametrize("rdma", [0, 1])
+def test_vmm_rdma_support_is_independent_of_fabric(driver, rdma):
+    attr = object()
+    attrs = driver.CUdevice_attribute
+    attrs.CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = attr
+    driver.cuDeviceGetAttribute.side_effect = lambda key, device: (
+        0, rdma if key is attr else 1
+    )
+    driver.cuMemGetAllocationGranularity = MagicMock(return_value=(0, 2097152))
+
+    backend = CudaVmmBackend(device=2)
+    assert backend.allocate(0x1000000, 2097152) == 42
+    assert backend.allocate(0x1200000, 2097152) == 42
+    driver.cuDeviceGetAttribute.assert_any_call(attr, 2)
+    assert driver.cuDeviceGetAttribute.call_count == 2
+    prop = driver.cuMemGetAllocationGranularity.call_args.args[0]
+    assert prop.allocFlags.gpuDirectRDMACapable == rdma
+    for call in driver.cuMemCreate.call_args_list:
+        prop = call.args[1]
+        assert prop.requestedHandleTypes == 8
+        assert prop.allocFlags.gpuDirectRDMACapable == rdma
 
 
 def test_supported_device_uses_fabric(driver):

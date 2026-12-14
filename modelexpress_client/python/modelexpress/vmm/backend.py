@@ -65,8 +65,8 @@ class CudaVmmBackend:
       - Per-allocation teardown via cuMemUnmap + cuMemRelease
       - VA reserve cleanup via cuMemAddressFree
 
-    The gpuDirectRDMACapable flag is set on every chunk allocation so the
-    range is registerable with NIXL/UCX for RDMA.
+    On devices that support GPUDirect RDMA for VMM, request allocations
+    that NIXL/UCX can register for RDMA.
 
     A CUDA context must already exist on the calling thread when methods
     are invoked. The simplest way is to call torch.cuda.set_device(device)
@@ -102,6 +102,19 @@ class CudaVmmBackend:
                     "MNNVL cuda_ipc peer-to-peer will NOT be available",
                     self._device,
                 )
+        # Some devices support VMM but reject cuMemCreate with the RDMA
+        # flag. Keep the previous request when older bindings lack the query.
+        rdma_attr = getattr(
+            self._cu.CUdevice_attribute,
+            "CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED",
+            None,
+        )
+        self._rdma_supported = rdma_attr is None or bool(
+            self._call(
+                "cuDeviceGetAttribute",
+                self._cu.cuDeviceGetAttribute(rdma_attr, self._device),
+            )
+        )
         self._granularity = self._compute_granularity()
         logger.debug(
             "CudaVmmBackend initialized device=%d granularity=%d",
@@ -305,9 +318,7 @@ class CudaVmmBackend:
             self._cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
         )
         prop.location.id = self._device
-        # GPUDirect RDMA capable so NIXL/UCX can register the resulting
-        # range with the HCA without bouncing through host memory.
-        prop.allocFlags.gpuDirectRDMACapable = 1
+        prop.allocFlags.gpuDirectRDMACapable = int(self._rdma_supported)
         # Without this the allocation has no exportable handle types, so
         # cuMemExportToShareableHandle(FABRIC) fails and MNNVL P2P is impossible.
         if handle_type is not None:

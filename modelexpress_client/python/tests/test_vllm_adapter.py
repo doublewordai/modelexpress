@@ -1782,6 +1782,50 @@ def test_discovery_keeps_exact_k3_collective_state_local(
     assert op.collective.workspace is workspace
 
 
+@pytest.mark.parametrize(
+    "class_module,subclass,excluded",
+    [
+        ("vllm.distributed.parallel_state", False, True),
+        ("vllm.distributed.device_communicators.cuda_communicator", False, True),
+        ("vllm.distributed.device_communicators.custom_all_reduce", False, True),
+        ("torch.distributed.distributed_c10d", False, True),
+        ("torch.distributed", False, False),
+        ("torch._C._distributed_c10d", False, True),
+        ("torch.distributed._symmetric_memory", False, True),
+        ("torch.distributed.checkpoint.stateful", False, False),
+        ("vllm.distributed.parallel_state", True, True),
+        ("vllm.distributed_extra", False, False),
+        ("vllm.model_executor.layers.quantization.fp8", False, False),
+    ],
+)
+def test_discovery_keeps_distributed_state_local(
+    mock_accelerator_backend_cls, class_module, subclass, excluded,
+):
+    """TP all-reduce state behind GroupCoordinator stays local; quant tensors transfer."""
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = nn.Module()
+    model.quant = SimpleNamespace(scale=torch.ones(4))
+    group_cls = type("GroupCoordinator", (), {"__module__": class_module})
+    if subclass:
+        group_cls = type("CustomGroup", (group_cls,), {"__module__": "my_plugin"})
+    group = group_cls()
+    buffer_t = torch.zeros(8)
+    epochs = torch.zeros(4, dtype=torch.int32)
+    rank_data = torch.zeros(16)
+    group.device_communicator = SimpleNamespace(
+        ca_comm=SimpleNamespace(mnnvl_buffer_t=buffer_t, epochs=epochs),
+        symm_mem=[rank_data],
+    )
+    model.tp_group = group
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (buffer_t, epochs, rank_data):
+        assert (tensor.data_ptr() in registered_ptrs) is not excluded
+    assert group.device_communicator.ca_comm.mnnvl_buffer_t is buffer_t
+
+
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
     """A loader that strands a complete pair after replay must fail explicitly."""
     prefix = "model.layers.0.self_attn.indexer"
@@ -1841,6 +1885,32 @@ def test_indexer_replay_scopes_mtp_completeness_validation(monkeypatch, has_draf
     assert enabled == [True]
 
 
+def _split_indexer(deepseek, prefix, layout):
+    """Build the checkpoint parameters that newer vLLM fuses after loading."""
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    if layout == "block":
+        from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+        quant = Fp8Config(weight_block_size=[128, 128])
+    else:
+        from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+        fp8 = {"dtype": "fp8_e4m3", "qscheme": "per_channel"}
+        quant = QuarkConfig({
+            "global_quant_config": {
+                "weight": fp8 | {"is_dynamic": False},
+                "input_tensors": fp8 | {"is_dynamic": True},
+            },
+            "layer_type_quant_config": {},
+            "exclude": [],
+        })
+    indexer = torch.nn.Module()
+    indexer.head_dim, indexer.n_head = 128, 4
+    indexer.process_weights_after_loading = lambda: deepseek.fuse_indexer_wk_weights_proj(indexer)
+    with set_default_torch_dtype(torch.bfloat16):
+        deepseek.init_indexer_wk_weights_proj(indexer, 128, quant, prefix)
+    return indexer
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires real vLLM and CUDA")
 @pytest.mark.parametrize("scale_first", [False, True])
 @pytest.mark.parametrize("scale_layout", ["per_channel", "block"])
@@ -1859,42 +1929,63 @@ def test_fp8_indexer_replay_preserves_vllm_fused_projection(monkeypatch, scale_f
         monkeypatch.setattr(deepseek, "is_pp_missing_parameter", lambda name, model: False)
     monkeypatch.setattr(deepseek, "fused_moe_make_expert_params_mapping", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek, "get_spec_layer_idx_from_weight_name", lambda config, name: None)
-    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
-        projection = MergedColumnParallelLinear(
-            128, [128, 4], bias=False, params_dtype=torch.bfloat16, disable_tp=True,
-        )
-        projection.weight.data.fill_(-3)
+    config = VllmConfig()
+    with set_current_vllm_config(config), torch.device("cuda"):
         prefix = "layers.0.self_attn.indexer"
         fused_name = f"{prefix}.wk_weights_proj.weight"
+        split = hasattr(deepseek, "init_indexer_wk_weights_proj")
+        if split:
+            from vllm.distributed import parallel_state
+
+            group = SimpleNamespace(rank_in_group=0, world_size=1)
+            monkeypatch.setattr(parallel_state, "_TP", group)
+            config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+            indexer = _split_indexer(deepseek, prefix, scale_layout)
+            projection = indexer.wk_weights_proj
+            params = list(indexer.named_parameters(prefix=prefix))
+        else:
+            projection = MergedColumnParallelLinear(
+                128, [128, 4], bias=False, params_dtype=torch.bfloat16, disable_tp=True,
+            )
+            params = [(fused_name, projection.weight)]
+        projection.weight.data.fill_(-3)
         snapshots = []
         model = SimpleNamespace(
             use_mha=False,
             config=SimpleNamespace(n_routed_experts=1, n_shared_experts=0),
             is_fused_shared_expert_enabled=False,
+            fused_shared_expert_layers=set(),
             num_redundant_experts=0,
-            named_parameters=lambda: [(fused_name, projection.weight)],
+            named_parameters=lambda: params,
         )
 
         def load_weights(items):
             """Exercise vLLM's model loader and capture each resulting fused tensor."""
             loaded = deepseek.DeepseekV2Model.load_weights(model, items)
-            assert fused_name in loaded
+            if split:
+                assert {name for name, _ in weights} <= loaded
+            else:
+                assert fused_name in loaded
             snapshots.append(projection.weight.detach().clone())
 
         model.load_weights = load_weights
         weight = (torch.arange(128 * 128).reshape(128, 128) % 8).to(torch.float8_e4m3fn)
         scale = torch.full((128,) if scale_layout == "per_channel" else (1, 1), 2.0)
         expected = (weight.float() * 2).to(torch.bfloat16)
-        weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.weight_scale_inv", scale)]
+        scale_name = "weight_scale" if split and scale_layout == "per_channel" else "weight_scale_inv"
+        weights = [(f"{prefix}.wk.weight", weight), (f"{prefix}.wk.{scale_name}", scale)]
         if scale_first:
             weights.reverse()
         adapter = object.__new__(VllmAdapter)
         adapter.apply_weight_iter(LoadResult(value=model, model=model), iter(weights))
 
         assert len(snapshots) == 2
-        torch.testing.assert_close(snapshots[0][:128], expected)
-        torch.testing.assert_close(snapshots[0][128:], torch.full((4, 128), -3, dtype=torch.bfloat16))
-        torch.testing.assert_close(snapshots[1], snapshots[0])
+        assert torch.equal(snapshots[1].view(torch.uint8), snapshots[0].view(torch.uint8))
+        if split:
+            indexer.wk.quant_method.process_weights_after_loading(indexer.wk)
+            indexer.process_weights_after_loading()
+        torch.testing.assert_close(projection.weight[:128], expected)
+        torch.testing.assert_close(projection.weight[128:], torch.full((4, 128), -3, dtype=torch.bfloat16))
         assert not getattr(model, "_pending_indexer_wk_fp8", {})
 
 
@@ -1963,3 +2054,176 @@ def test_load_via_native_uses_cold_start_format(monkeypatch, fmt, expected):
     assert loader.call_args.args[0].load_format == expected
     assert loader.call_args.args[0] is not adapter.load_config
     assert getattr(adapter.load_config, "load_format", None) == original
+
+
+def test_exclude_predicate_tolerates_non_string_module():
+    """A class exposing __module__ as a property (e.g. wrapt 1.x ObjectProxy) must not raise."""
+
+    class Proxy:
+        @property
+        def __module__(self):  # noqa: PLW3201
+            return "proxied"
+
+    assert VllmAdapter._exclude_hidden_tensor_object(Proxy()) is False
+
+
+def test_streaming_reload_prefers_start_and_finish_reload(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    start_mock = MagicMock()
+    finish_mock = MagicMock()
+    reload_mod.start_reload = start_mock
+    reload_mod.finish_reload = finish_mock
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    start_mock.assert_called_once_with(model)
+    finish_mock.assert_called_once_with(model, model_config, adapter.target_device)
+
+
+def test_streaming_reload_falls_back_to_layerwise_when_start_reload_absent(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    init_lw = MagicMock()
+    fin_lw = MagicMock()
+    reload_mod.initialize_layerwise_reload = init_lw
+    reload_mod.finalize_layerwise_reload = fin_lw
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+
+    adapter.begin_streaming_reload(result)
+    adapter.end_streaming_reload(result)
+
+    init_lw.assert_called_once_with(model)
+    fin_lw.assert_called_once_with(model, model_config)
+
+
+def test_abort_streaming_reload_resets_direct_reload_without_finishing(monkeypatch):
+    model_config = _model_config()
+    vllm_config = _context_config(load_device="cpu")
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Linear(2, 2)
+    model._direct_reload_begun = True
+    model._loaded_params = {"weight"}
+    result = LoadResult(value=model, model=model)
+
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    finish_mock = MagicMock()
+    lifecycle_mod = SimpleNamespace(_weight_update_active=True)
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.finish_reload = finish_mock
+    reload_mod.lifecycle = lifecycle_mod
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+
+    adapter.abort_streaming_reload(result)
+
+    finish_mock.assert_not_called()
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert lifecycle_mod._weight_update_active is False
+
+
+@pytest.mark.parametrize("fail_retry", [False, True])
+def test_direct_reload_partial_failure_retries_without_publishing(monkeypatch, fail_retry):
+    """A failed stream is aborted, never finalized or published as ready."""
+    from modelexpress.adapter import StrategyFailed
+    from modelexpress.load_strategy import execute_load_strategies
+    from modelexpress.load_strategy.base import LoadStrategy
+
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    model = nn.Linear(2, 2)
+    pointers = [p.data_ptr() for p in model.parameters()]
+    events = []
+    lifecycle = SimpleNamespace(_weight_update_active=False)
+    reload_mod = ModuleType("vllm.model_executor.model_loader.reload")
+    direct_mod = ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct_mod.direct_reload_active = lambda m: getattr(m, "_direct_reload_begun", False)
+    reload_mod.lifecycle = lifecycle
+
+    def start(m):
+        assert m is model
+        assert not lifecycle._weight_update_active
+        assert not direct_mod.direct_reload_active(m)
+        m._direct_reload_begun = True
+        m._loaded_params = set()
+        lifecycle._weight_update_active = True
+        events.append("start")
+
+    def finish(m, config, device):
+        assert m._loaded_params == {"weight", "bias"}
+        assert all(torch.all(p == 4) for p in m.parameters())
+        del m._direct_reload_begun, m._loaded_params
+        lifecycle._weight_update_active = False
+        events.append("finish")
+
+    reload_mod.start_reload = start
+    reload_mod.finish_reload = finish
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload", reload_mod)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.model_loader.reload.direct", direct_mod
+    )
+    monkeypatch.setattr(adapter, "all_gather_state", lambda state: (state,))
+    reinit = MagicMock(side_effect=AssertionError("reload must retain the live model"))
+    monkeypatch.setattr(adapter, "reinit_for_retry", reinit)
+    register = MagicMock(side_effect=lambda *args: events.append("register"))
+    publish = MagicMock(side_effect=lambda *args: events.append("publish"))
+    monkeypatch.setattr("modelexpress.load_strategy.base.register_tensors", register)
+    monkeypatch.setattr("modelexpress.load_strategy.publish_source_if_supported", publish)
+
+    class Stream(LoadStrategy):
+        def __init__(self, name, fail):
+            self.name = name
+            self.fail = fail
+
+        def load(self, result, ctx):
+            assert result.model is model
+            assert direct_mod.direct_reload_active(model)
+            assert model._loaded_params == set()
+            events.append(self.name)
+            with torch.no_grad():
+                model.weight.fill_(float("nan") if self.fail else 4)
+                model._loaded_params.add("weight")
+                if self.fail:
+                    raise StrategyFailed("interrupted stream", mutated=True)
+                model.bias.fill_(4)
+                model._loaded_params.add("bias")
+            return result
+
+    ctx = SimpleNamespace(
+        adapter=adapter,
+        is_reload=True,
+        global_rank=0,
+        identity=SimpleNamespace(model_name="m"),
+    )
+    strategies = [Stream("first", True), Stream("retry", fail_retry)]
+    if fail_retry:
+        with pytest.raises(RuntimeError, match="No loading strategy succeeded"):
+            execute_load_strategies(model, ctx, strategies)
+        assert events == ["start", "first", "start", "retry"]
+        register.assert_not_called()
+        publish.assert_not_called()
+    else:
+        assert execute_load_strategies(model, ctx, strategies) is model
+        assert events == ["start", "first", "start", "retry", "finish", "register", "publish"]
+        register.assert_called_once()
+        publish.assert_called_once()
+    reinit.assert_not_called()
+    assert [p.data_ptr() for p in model.parameters()] == pointers
+    assert "_direct_reload_begun" not in model.__dict__
+    assert "_loaded_params" not in model.__dict__
+    assert not lifecycle._weight_update_active

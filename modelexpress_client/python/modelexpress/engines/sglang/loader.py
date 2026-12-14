@@ -5,16 +5,12 @@
 
 from __future__ import annotations
 
-import copy
 import logging
 import os
-import threading
 import time
 import uuid
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as pkg_version
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,7 +27,7 @@ from ...load_strategy import (
 from ...load_strategy.base import clear_exception_tracebacks
 from ...load_strategy.context import LoadResult
 from ...metadata.payload import tensor_source_metadata, worker_tensor_descriptors
-from ...metadata.publish import _heartbeat_threads, _worker_servers
+from ...metadata.publish import PublicationKey, _heartbeat_threads, _worker_servers, publication_key
 from ...metadata.publisher import PublisherThread
 from ...metrics import enable_metrics
 from ...metrics import metrics as selection_metrics
@@ -47,7 +43,6 @@ from ...topology import (
 from .adapter import (
     _get_model_name,
     build_sglang_load_context,
-    build_sglang_source_identity,
     is_sglang_draft_model,
 )
 from .artifacts import (
@@ -55,7 +50,6 @@ from .artifacts import (
     install_sglang_cache_artifacts,
     schedule_sglang_cache_artifact_publish,
 )
-from .draft_weights import draft_tensor_namespace, draft_weight_adapter_for
 
 logger = logging.getLogger("modelexpress.engines.sglang.loader")
 _TRANSFER_ENGINE_BATCH_BYTES = 1024 * 1024 * 1024
@@ -91,95 +85,12 @@ def _iter_receive_batches(
         yield batch
 
 
-class _DraftPublicationGate:
-    """Keep a main load undiscoverable until its draft joins the manifest."""
-
-    def __init__(self, grace_secs: float | None):
-        self._released = threading.Event()
-        self._grace_secs = grace_secs
-        self._deadline: float | None = None
-        self._expired_logged = False
-
-    def arm(self) -> None:
-        if self._grace_secs is not None:
-            self._deadline = time.monotonic() + self._grace_secs
-
-    def release(self) -> None:
-        self._released.set()
-
-    def is_open(self) -> bool:
-        if self._released.is_set():
-            return True
-        if self._deadline is None or time.monotonic() < self._deadline:
-            return False
-        if not self._expired_logged:
-            self._expired_logged = True
-            logger.warning(
-                "Speculative draft pass did not reach the ModelExpress loader "
-                "within %.0fs of the target load; publishing the target without "
-                "draft tensors",
-                self._grace_secs,
-            )
-        return True
-
-
-_tensor_registry: dict[int, dict[str, torch.Tensor]] = {}
-_nixl_managers: dict[int, NixlTransferManager] = {}
-_loader_registry: dict[int, MxModelLoader] = {}
+_tensor_registry: dict[PublicationKey, dict[str, torch.Tensor]] = {}
+_nixl_managers: dict[PublicationKey, NixlTransferManager] = {}
 # Keep native operations and registered storage alive if a load is interrupted.
 _pending_transfer_engine_receives: dict[
     object, tuple[object | None, object, dict[str, torch.Tensor]]
 ] = {}
-# Main-pass publication gates awaiting this device's speculative draft pass.
-_draft_publication_gates: dict[int, _DraftPublicationGate] = {}
-
-
-def _sglang_version() -> str:
-    try:
-        return pkg_version("sglang")
-    except PackageNotFoundError:
-        return ""
-
-
-def _speculative_server_args():
-    """Return SGLang's speculative settings for this process, if available."""
-    try:
-        from sglang.srt.runtime_context import get_spec
-
-        return get_spec()
-    except Exception:
-        pass
-    try:
-        from sglang.srt.server_args import get_global_server_args
-
-        return get_global_server_args()
-    except Exception:
-        return None
-
-
-def _expects_draft_pass(ctx: LoadContext) -> bool:
-    """Wait only for an MX draft that can join the main P2P publication."""
-    if not ctx.p2p_enabled or envs.MX_DISABLE_DRAFT_P2P:
-        return False
-    spec = _speculative_server_args()
-    algorithm = getattr(spec, "speculative_algorithm", None)
-    algorithm = str(getattr(algorithm, "name", algorithm) or "").upper()
-    if algorithm in ("", "NONE", "NGRAM"):
-        return False
-    draft_format = getattr(spec, "speculative_draft_load_format", None)
-    draft_format = getattr(draft_format, "value", draft_format)
-    if draft_format is not None and str(draft_format) != "remote_instance":
-        return False
-    draft_config = copy.copy(ctx.model_config)
-    draft_config.model_path = (
-        getattr(spec, "speculative_draft_model_path", None)
-        or _get_model_name(ctx.model_config)
-    )
-    for attr in ("revision", "quantization"):
-        value = getattr(spec, f"speculative_draft_model_{attr}", None)
-        if value is not None:
-            setattr(draft_config, attr, value)
-    return build_sglang_source_identity(draft_config) == ctx.identity
 
 
 def _coalesce_cuda_memory_regions(
@@ -246,8 +157,6 @@ class MxModelLoader:
         self._ctx: LoadContext | None = None
         self._weights_released = False
         self._weights_valid = True
-        self._strict_draft_publication = False
-        self._draft_weight_adapter = None
 
     def load_model(
         self,
@@ -310,86 +219,9 @@ class MxModelLoader:
             model_config,
             device_config,
         )
-        is_draft = is_sglang_draft_model(model_config)
-        ctx.p2p_role = "draft" if is_draft else "main"
-        draft_gate: _DraftPublicationGate | None = None
-        strict_draft = False
-        if is_draft:
-            main_loader = _loader_registry.get(ctx.device_id)
-            main_ctx = main_loader._ctx if main_loader is not None else None
-            target_path = (
-                _get_model_name(main_ctx.model_config)
-                if main_ctx is not None
-                else getattr(_speculative_server_args(), "model_path", None)
-            )
-            if _get_model_name(model_config) != target_path:
-                ctx.model_streamer_uri = _get_model_name(model_config)
-            draft_adapter = draft_weight_adapter_for(
-                type(model).__name__, role="draft", model=model
-            )
-            same_checkpoint = (
-                main_ctx is not None
-                and main_ctx.p2p_enabled
-                and ctx.p2p_enabled
-                and main_ctx.identity == ctx.identity
-            )
-            compatible_adapter = (
-                same_checkpoint
-                and draft_adapter is not None
-                and main_loader._draft_weight_adapter is not None
-                and draft_adapter.compatible_main(main_loader._draft_weight_adapter)
-            )
-            namespace = (
-                draft_tensor_namespace(
-                    ctx.identity,
-                    main_loader._draft_weight_adapter,
-                    draft_adapter,
-                    type(model).__name__,
-                    _sglang_version(),
-                    envs.MX_MODEL_URI or ctx.identity.model_name,
-                )
-                if compatible_adapter and ctx.identity.pipeline_parallel_size == 1
-                else None
-            )
-            if namespace is not None and not envs.MX_DISABLE_DRAFT_P2P:
-                # Same checkpoint (MTP / NextN): join the main load's
-                # publication through its NIXL agent instead of binding
-                # MX_METADATA_PORT + device_id a second time.
-                ctx.shared_nixl_manager = _nixl_managers.get(ctx.device_id)
-                ctx.draft_tensor_namespace = namespace
-                strict_draft = main_loader._strict_draft_publication
-            else:
-                # Unknown layouts, an unpinned checkpoint or a different
-                # draft identity fall back to SGLang's storage loader.
-                ctx.p2p_enabled = False
-            draft_gate = _draft_publication_gates.pop(ctx.device_id, None)
-        elif _expects_draft_pass(ctx):
-            self._draft_weight_adapter = draft_weight_adapter_for(
-                type(model).__name__, role="main", model=model
-            )
-            self._strict_draft_publication = (
-                self._draft_weight_adapter is not None
-                and ctx.identity.pipeline_parallel_size == 1
-                and bool(ctx.identity.revision)
-                and bool(_sglang_version())
-            )
-            if self._strict_draft_publication:
-                main_gate = _DraftPublicationGate(grace_secs=None)
-                _draft_publication_gates[ctx.device_id] = main_gate
-                if envs.MX_ARTIFACT_READY_URL.strip():
-                    ctx.source_ready_fn = (
-                        lambda: main_gate.is_open() and _sglang_health_ready(ctx)
-                    )
-                else:
-                    ctx.source_ready_fn = main_gate.is_open
-        elif not is_draft:
-            self._draft_weight_adapter = draft_weight_adapter_for(
-                type(model).__name__, role="main", model=model
-            )
-        if not is_draft and ctx.source_ready_fn is None and envs.MX_ARTIFACT_READY_URL.strip():
+        if envs.MX_ARTIFACT_READY_URL.strip():
             ctx.source_ready_fn = lambda: _sglang_health_ready(ctx)
-        if not is_draft:
-            self._ctx = ctx
+        self._ctx = ctx
 
         logger.info(
             "[Worker %s] SGLang MxModelLoader starting (model=%s, "
@@ -399,16 +231,7 @@ class MxModelLoader:
             ctx.p2p_enabled,
             ctx.p2p_role,
         )
-        try:
-            model = self._run_nixl_load(model, ctx)
-        finally:
-            if draft_gate is not None and (
-                not strict_draft or ctx.draft_published
-            ):
-                draft_gate.release()
-            main_gate_pending = _draft_publication_gates.get(ctx.device_id)
-            if not is_draft and main_gate_pending is not None:
-                main_gate_pending.arm()
+        model = self._run_nixl_load(model, ctx)
 
         total_time = time.perf_counter() - load_start
         logger.info(
@@ -433,25 +256,17 @@ class MxModelLoader:
         ):
             model = run_load_strategy_chain(model, ctx)
 
-        if not is_main:
-            if ctx.p2p_enabled and ctx.nixl_manager is not None:
-                # Same checkpoint, same SourceIdentity: extend the main load's
-                # manifest instead of registering a second source under a
-                # colliding mx_source_id.
-                _tensor_registry.setdefault(ctx.device_id, {}).update(ctx.tensors)
-            return model
-
-        _loader_registry[ctx.device_id] = self
-        _tensor_registry[ctx.device_id] = ctx.tensors
+        key = publication_key(ctx.device_id, ctx.publication_namespace)
+        _tensor_registry[key] = ctx.tensors
         if ctx.nixl_manager is not None:
-            _nixl_managers[ctx.device_id] = ctx.nixl_manager
+            _nixl_managers[key] = ctx.nixl_manager
         else:
-            _nixl_managers.pop(ctx.device_id, None)
-
-        with selection_metrics.time_load_phase(
-            "sglang", ctx.identity.model_name, "publish"
-        ):
-            schedule_sglang_cache_artifact_publish(ctx)
+            _nixl_managers.pop(key, None)
+        if is_main:
+            with selection_metrics.time_load_phase(
+                "sglang", ctx.identity.model_name, "publish"
+            ):
+                schedule_sglang_cache_artifact_publish(ctx)
         return model
 
     def before_weights_release(self, *, content_preserved: bool) -> None:
@@ -468,18 +283,20 @@ class MxModelLoader:
             raise RuntimeError("SGLang weight release cannot checkpoint an artifact publisher")
 
         drain_tensor_readers(ctx, timeout=envs.MX_TRANSFER_TIMEOUT)
-        publisher = _heartbeat_threads.get(ctx.worker_rank)
+        worker_key = publication_key(ctx.worker_rank, ctx.publication_namespace)
+        device_key = publication_key(ctx.device_id, ctx.publication_namespace)
+        publisher = _heartbeat_threads.get(worker_key)
         if publisher is not None:
             publisher.stop_for_checkpoint()
-            del _heartbeat_threads[ctx.worker_rank]
-        server = _worker_servers.get(ctx.device_id)
+            del _heartbeat_threads[worker_key]
+        server = _worker_servers.get(device_key)
         if server is not None:
             server.stop()
-            del _worker_servers[ctx.device_id]
+            del _worker_servers[device_key]
         if ctx.nixl_manager is not None:
             ctx.nixl_manager.shutdown()
             ctx.nixl_manager = None
-            _nixl_managers.pop(ctx.device_id, None)
+            _nixl_managers.pop(device_key, None)
         ctx.mx_client.close()
         self._weights_valid = self._weights_valid and content_preserved
         self._weights_released = True
@@ -497,7 +314,8 @@ class MxModelLoader:
         self._weights_valid = self._weights_valid and content_preserved
         if self._weights_valid and ctx.tensors:
             if register_tensors(None, ctx, reuse_discovered=True):
-                _nixl_managers[ctx.device_id] = ctx.nixl_manager
+                key = publication_key(ctx.device_id, ctx.publication_namespace)
+                _nixl_managers[key] = ctx.nixl_manager
                 publish_metadata(ctx)
             elif ctx.nixl_manager is not None:
                 ctx.nixl_manager.shutdown()
@@ -531,9 +349,7 @@ class MxModelLoader:
             return False
         if restored:
             self._restore_snapshot_endpoint(worker_host)
-        # Draft weights share the main publication or have no peer. The full
-        # allocation manifest also covers them when only the main loader reads.
-        if not ctx.tensors or not ctx.p2p_enabled or ctx.p2p_role == "draft":
+        if not ctx.tensors or not ctx.p2p_enabled or ctx.shares_main_publication:
             return False
         bases = [address for address, _ in extents]
         for tensor in ctx.tensors.values():
@@ -567,7 +383,7 @@ class MxModelLoader:
         if not self._weights_released:
             raise RuntimeError("Cannot publish a snapshot refill outside a release")
         self._weights_valid = True
-        if self._ctx.p2p_role == "draft":
+        if self._ctx.shares_main_publication:
             # The restored main loader owns the publication on this device.
             self._ctx.shared_nixl_manager = _nixl_managers.get(self._ctx.device_id)
             self._weights_released = False
@@ -612,22 +428,8 @@ class MxModelLoader:
             model_config,
             device_config,
         )
-        if is_sglang_draft_model(model_config):
-            # TransferEngine publishes a separate source per load, so a draft
-            # would advertise its head under the target's SourceIdentity (same
-            # checkpoint) and replace the target's heartbeat, and its
-            # same-named tensors would match the target's manifest. SGLang's
-            # own transfer_engine backend likewise never publishes the draft.
-            # Load it natively; the nixl transport serves drafts over P2P.
-            logger.info(
-                "[Worker %s] Speculative draft on the transfer_engine "
-                "transport; loading natively without source publication",
-                ctx.global_rank,
-            )
-            result = ctx.adapter.load_via_native(
-                LoadResult(value=model, model=model)
-            )
-            ctx.tensors = {}
+        if not ctx.p2p_enabled:
+            result = ctx.adapter.load_via_native(LoadResult(value=model, model=model))
             self.remote_instance_transfer_engine_weight_info = {}
             return result.model.eval()
         self._ctx = ctx
@@ -1104,7 +906,8 @@ class MxModelLoader:
                 ),
             )
             heartbeat.start()
-            _heartbeat_threads[ctx.worker_rank] = heartbeat
+            key = publication_key(ctx.worker_rank, ctx.publication_namespace)
+            _heartbeat_threads[key] = heartbeat
         except Exception:
             logger.exception(
                 "[Worker %s] TransferEngine heartbeat startup failed "
