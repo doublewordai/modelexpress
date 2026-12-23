@@ -6,6 +6,9 @@ import hashlib
 import os
 import re
 import tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,8 +50,10 @@ def _allocation(address, size, device):
 
 def _verified_chunk(path, size, digest):
     with path.open("rb") as stream:
-        data = stream.read(size + 1)
-    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        data = bytearray(size)
+        if stream.readinto(data) != size or stream.read(1):
+            raise ValueError(f"Damaged snapshot weight chunk {path.name}")
+    if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"Damaged snapshot weight chunk {path.name}")
     return data
 
@@ -70,34 +75,53 @@ def _store_chunk(root, data):
     return digest
 
 
+def _pipeline(enabled):
+    # Only the calling rank may touch CUDA. Join all I/O before CRIU or
+    # resuming generation, including after a failing read, digest or copy.
+    return ThreadPoolExecutor(max_workers=1) if enabled else nullcontext()
+
+
 @dataclass(frozen=True)
 class SnapshotWeights:
     root: Path
     extents: tuple
     digests: tuple
+    pipelined: bool = False
 
     @classmethod
-    def save(cls, root, extents, device):
+    def save(cls, root, extents, device, *, pipelined=False):
         root = Path(root)
+        extents = tuple(extents)
         if not root.is_absolute() or not root.is_dir() or not extents:
             raise ValueError(
                 "Snapshot weights require a mounted absolute store and live extents"
             )
+        # Keep I/O in flight across small allocations. Each future belongs
+        # to one extent and completes in the original chunk order.
         digests = []
-        for address, size in extents:
-            region = _allocation(address, size, device)
-            digests.append(
-                tuple(
-                    _store_chunk(root, memoryview(chunk.cpu().numpy()))
-                    for chunk in region.split(_CHUNK_BYTES)
-                )
-            )
+        pending = deque()
+        with _pipeline(pipelined) as io:
+            for address, size in extents:
+                region = _allocation(address, size, device)
+                saved = []
+                digests.append(saved)
+                for chunk in region.split(_CHUNK_BYTES):
+                    if len(pending) == 2:
+                        target, job = pending.popleft()
+                        target.append(job.result())
+                    data = memoryview(chunk.cpu().numpy())
+                    if io is None:
+                        saved.append(_store_chunk(root, data))
+                    else:
+                        pending.append((saved, io.submit(_store_chunk, root, data)))
+            for target, job in pending:
+                target.append(job.result())
         directory = os.open(root, os.O_DIRECTORY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
-        return cls(root, tuple(extents), tuple(digests))
+        return cls(root, extents, tuple(map(tuple, digests)), pipelined)
 
     def validate_extents(self, extents):
         if tuple(extents) != self.extents:
@@ -105,16 +129,33 @@ class SnapshotWeights:
 
     def refill(self, extents, device, *, from_peer=False):
         self.validate_extents(extents)
-        for (address, size), digests in zip(self.extents, self.digests, strict=True):
-            region = _allocation(address, size, device)
-            for chunk, digest in zip(region.split(_CHUNK_BYTES), digests, strict=True):
-                if (
-                    from_peer
-                    and hashlib.sha256(memoryview(chunk.cpu().numpy())).hexdigest()
-                    == digest
+        pending = deque()
+        with _pipeline(self.pipelined) as io:
+            for (address, size), digests in zip(
+                self.extents, self.digests, strict=True
+            ):
+                region = _allocation(address, size, device)
+                for chunk, digest in zip(
+                    region.split(_CHUNK_BYTES), digests, strict=True
                 ):
-                    continue
-                data = bytearray(
-                    _verified_chunk(self.root / digest, chunk.numel(), digest)
-                )
-                chunk.copy_(torch.frombuffer(data, dtype=torch.uint8))
+                    if (
+                        from_peer
+                        and hashlib.sha256(memoryview(chunk.cpu().numpy())).hexdigest()
+                        == digest
+                    ):
+                        continue
+                    path = self.root / digest
+                    if io is None:
+                        data = _verified_chunk(path, chunk.numel(), digest)
+                        chunk.copy_(torch.frombuffer(data, dtype=torch.uint8))
+                        continue
+                    job = io.submit(_verified_chunk, path, chunk.numel(), digest)
+                    pending.append((chunk, job))
+                    if len(pending) == 2:
+                        _copy_verified(*pending.popleft())
+            for target, job in pending:
+                _copy_verified(target, job)
+
+
+def _copy_verified(target, job):
+    target.copy_(torch.frombuffer(job.result(), dtype=torch.uint8))
