@@ -3,6 +3,7 @@
 
 """Tests for the vLLM engine adapter."""
 
+import importlib
 import json
 import os
 import sys
@@ -307,7 +308,7 @@ def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch
     """Resolve a bare CUDA device through vLLM's current platform."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 2
+    _stub_vllm_world_group(monkeypatch, local_rank=2)
     vllm_config = _context_config(load_device=None)
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -322,7 +323,7 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
     """Preserve an explicitly configured CUDA device index."""
     _stub_vllm_current_device(monkeypatch, current_device=2)
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 3
+    _stub_vllm_world_group(monkeypatch, local_rank=3)
     vllm_config = _context_config(load_device="cuda:3")
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
@@ -336,13 +337,188 @@ def test_build_vllm_load_context_keeps_explicit_cuda_index(monkeypatch):
 def test_build_vllm_load_context_uses_node_rank_as_node_rank(monkeypatch):
     """Populate node rank from vLLM's parallel configuration."""
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
     vllm_config = _context_config(load_device="cuda:0")
     vllm_config.parallel_config.node_rank = 1
 
     ctx = build_vllm_load_context(vllm_config, _model_config())
 
     assert ctx.node_rank == 1
+
+
+def _build_ray_load_context(
+    monkeypatch,
+    *,
+    global_rank: int,
+    local_rank: int,
+    device_count: int = 4,
+    backend: object = "ray",
+    **parallel_overrides,
+):
+    _stub_metadata_client(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms",
+        SimpleNamespace(current_platform=SimpleNamespace(device_count=lambda: device_count)),
+    )
+    _stub_vllm_world_group(monkeypatch, local_rank=local_rank)
+    vllm_config = _context_config(load_device=f"cuda:{local_rank}")
+    pc = vllm_config.parallel_config
+    pc.distributed_executor_backend = backend
+    pc.node_rank = 0
+    pc.master_addr = "127.0.0.1"
+    pc.data_parallel_master_ip = "127.0.0.1"
+    for key, value in parallel_overrides.items():
+        setattr(pc, key, value)
+    with patch("torch.distributed.is_initialized", return_value=True), patch(
+        "torch.distributed.get_rank", return_value=global_rank
+    ):
+        return build_vllm_load_context(vllm_config, _model_config())
+
+
+@pytest.mark.parametrize(
+    ("global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        (0, 0, 0, "127.0.0.1"),
+        (3, 3, 0, "127.0.0.1"),
+        (4, 0, 1, None),
+        (7, 3, 1, None),
+        (8, 0, 2, None),
+        (15, 3, 3, None),
+    ],
+)
+def test_build_vllm_load_context_ray_multinode_derives_node_rank_and_head_addr(
+    monkeypatch,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray derives node_rank from rank placement and drops loopback master_addr on non-head nodes."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "leader-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=2,
+        world_size=16,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://leader-pod.svc.ns:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("world_size", "dp_rank", "global_rank", "local_rank", "expected_node_rank", "expected_head_addr"),
+    [
+        pytest.param(8, 0, 0, 0, 0, "127.0.0.1", id="dp0-node0-rank0"),
+        pytest.param(8, 0, 5, 1, 1, "10.0.0.10", id="dp0-node1-cross-node-tp"),
+        pytest.param(8, 1, 8, 0, 2, "10.0.0.10", id="dp1-node2-rank0"),
+        pytest.param(8, 1, 15, 3, 3, "10.0.0.10", id="dp1-node3-cross-node-tp"),
+        pytest.param(4, 0, 2, 2, 0, "127.0.0.1", id="elastic-ep-dp0-node0"),
+        pytest.param(4, 1, 0, 0, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank0"),
+        pytest.param(4, 1, 3, 3, 1, "10.0.0.10", id="elastic-ep-dp1-node1-rank3"),
+    ],
+)
+def test_build_vllm_load_context_ray_dp_multinode_uses_flat_rank_and_dp_master_ip(
+    monkeypatch,
+    world_size,
+    dp_rank,
+    global_rank,
+    local_rank,
+    expected_node_rank,
+    expected_head_addr,
+):
+    """Multi-node Ray with DP (global-offset or per-DP ranks) gives each (dp_rank, node) slice a unique node_rank."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.delenv("LWS_LEADER_ADDRESS", raising=False)
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=2,
+        data_parallel_rank=dp_rank,
+        data_parallel_master_ip="10.0.0.10",
+        tensor_parallel_size=world_size,
+        pipeline_parallel_size=1,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == expected_node_rank
+    assert ctx.head_addr == expected_head_addr
+    expected_url = (
+        "http://127.0.0.1:8000/health"
+        if expected_node_rank == 0
+        else "http://10.0.0.10:8000/health"
+    )
+    assert _vllm_health_url(ctx) == expected_url
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "dp_rank", "world_size", "global_rank", "local_rank"),
+    [
+        pytest.param(1, 0, 4, 2, 2, id="single-node-tp4"),
+        pytest.param(2, 1, 2, 1, 1, id="single-node-dp2-tp2-per-dp-rank"),
+        pytest.param(2, 1, 2, 3, 1, id="single-node-dp2-tp2-global-rank"),
+    ],
+)
+def test_build_vllm_load_context_single_node_ray_keeps_loopback_head_addr(
+    monkeypatch,
+    dp_size,
+    dp_rank,
+    world_size,
+    global_rank,
+    local_rank,
+):
+    """Single-node Ray (including multi-DP on one node) keeps node_rank=0 and loopback head_addr."""
+    from modelexpress.engines.vllm.artifacts import _vllm_health_url
+
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", "other-pod.svc.ns")
+    monkeypatch.delenv("MX_ARTIFACT_READY_URL", raising=False)
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=global_rank,
+        local_rank=local_rank,
+        data_parallel_size=dp_size,
+        data_parallel_rank=dp_rank,
+        world_size=world_size,
+    )
+
+    assert ctx.node_rank == 0
+    assert ctx.head_addr == "127.0.0.1"
+    assert _vllm_health_url(ctx) == "http://127.0.0.1:8000/health"
+
+
+def test_build_vllm_load_context_ray_preserves_explicit_master_addr(monkeypatch):
+    """An explicit non-loopback master_addr takes precedence over data_parallel_master_ip."""
+
+    class _CustomRayExecutor:
+        uses_ray = True
+
+    ctx = _build_ray_load_context(
+        monkeypatch,
+        global_rank=4,
+        local_rank=0,
+        backend=_CustomRayExecutor,
+        master_addr="head.internal",
+        data_parallel_master_ip="10.0.0.10",
+        world_size=8,
+    )
+
+    assert ctx.node_rank == 1
+    assert ctx.head_addr == "head.internal"
 
 
 def test_before_rdma_receive_runs_layout_finalizers(monkeypatch):
@@ -406,7 +582,7 @@ def test_after_rdma_receive_releases_idle_cache_after_finalization(monkeypatch):
     }
     events = []
 
-    def finalize(value, names):
+    def finalize(value, names, capture_tensors=True):
         events.append("finalize")
         return value
 
@@ -440,7 +616,11 @@ def test_before_rdma_receive_leaves_allocator_cache_untouched(monkeypatch):
 
 def test_after_rdma_receive_does_not_release_cache_after_failed_finalization(monkeypatch):
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
-    monkeypatch.setattr(adapter, "_finalize_model_specific_weights", lambda value, names: value)
+    monkeypatch.setattr(
+        adapter,
+        "_finalize_model_specific_weights",
+        lambda value, names, capture_tensors=True: value,
+    )
     monkeypatch.setattr(adapter, "_refresh_host_quantization_state", MagicMock(side_effect=RuntimeError("refresh failed")))
     empty_cache = MagicMock()
     monkeypatch.setattr(adapter.accelerator_backend, "empty_cache", empty_cache)
@@ -903,6 +1083,52 @@ def test_rdma_lifecycle_discovers_prepared_tensors_and_finalizes_received_weight
     ]
 
 
+def test_before_rdma_receive_defers_target_local_finalizers(
+    monkeypatch,
+    mock_accelerator_backend_cls,
+):
+    """vLLM's model hook must not build target-local tensors before the receive."""
+
+    def process_weights_after_loading(model, model_config, target_device):
+        model.process_weights_after_loading()
+
+    _stub_vllm_process_weights_after_loading(monkeypatch, process_weights_after_loading)
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    model = _MhcBroadcastTopLevelModel()
+    result = LoadResult(value=model, model=model)
+
+    result = adapter.before_rdma_receive(result)
+
+    assert model.model.hc_attn_fn_broadcast is None
+    assert "finalize_mhc_broadcast_weights" not in vars(model.model)
+    transferred = ["model.hc_attn_fn", "model.hc_attn_scale"]
+    tensors = adapter.discover_tensors(result)
+    assert sorted(tensors) == transferred
+
+    tensors["model.hc_attn_fn"].fill_(7)
+    adapter.after_rdma_receive(result)
+
+    assert model.model.hc_attn_fn_broadcast.tolist() == [14.0]
+    assert sorted(adapter.discover_tensors(result)) == transferred
+
+
+def test_before_rdma_receive_restores_deferred_finalizers_on_failure(monkeypatch):
+    def process_weights_after_loading(model, model_config, target_device):
+        model.process_weights_after_loading()
+        raise RuntimeError("post-load processing failed")
+
+    _stub_vllm_process_weights_after_loading(monkeypatch, process_weights_after_loading)
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    model = _MhcBroadcastTopLevelModel()
+
+    with pytest.raises(RuntimeError, match="post-load processing failed"):
+        adapter.before_rdma_receive(LoadResult(value=model, model=model))
+
+    assert model.model.hc_attn_fn_broadcast is None
+    assert "finalize_mhc_broadcast_weights" not in vars(model.model)
+
+
 def test_finalize_model_specific_weights_requires_explicit_names_and_model():
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
 
@@ -1036,6 +1262,16 @@ def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
     monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
 
 
+def _stub_vllm_world_group(monkeypatch, *, local_rank: int) -> None:
+    """Stub vLLM's world group on the loaded module, real or mocked."""
+    distributed = importlib.import_module("vllm.distributed")
+    monkeypatch.setattr(
+        distributed,
+        "get_world_group",
+        lambda: SimpleNamespace(local_rank=local_rank),
+    )
+
+
 def _stub_metadata_client(monkeypatch) -> None:
     monkeypatch.setattr(
         "modelexpress.engines.vllm.adapter.create_metadata_client",
@@ -1157,6 +1393,30 @@ class _RdmaLifecycleModel(torch.nn.Module):
                 int(self.hc_attn_fn.item()),
             )
         )
+
+
+class _MhcBroadcastTopLevelModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = _MhcBroadcastModel()
+
+    def process_weights_after_loading(self) -> None:
+        self.model.finalize_mhc_broadcast_weights()
+        self.model.hc_attn_scale = self.model.hc_attn_fn.detach().abs().amax().reshape(1)
+
+
+class _MhcBroadcastModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("hc_attn_fn", torch.zeros(2))
+        self.hc_attn_fn_broadcast = None
+
+    def finalize_mhc_broadcast_weights(self) -> None:
+        broadcast = self.hc_attn_fn.detach().view(-1, 2).sum(dim=1)
+        if self.hc_attn_fn_broadcast is None:
+            self.hc_attn_fn_broadcast = broadcast
+        else:
+            self.hc_attn_fn_broadcast.copy_(broadcast)
 
 
 class _AttentionWithStaleHostScales(torch.nn.Module):
@@ -1407,6 +1667,63 @@ class TestModelOwnedShardSelection:
         )
 
         assert calls == [(str(tmp_path), "pinned", rule)]
+
+    @pytest.mark.parametrize("has_unused_rule", [True, False])
+    @pytest.mark.parametrize("loader_takes_borrow", [True, False])
+    def test_model_borrow_rule_reaches_a_loader_that_accepts_it(
+        self, tmp_path, monkeypatch, has_unused_rule, loader_takes_borrow
+    ):
+        calls = []
+
+        class BorrowLoader:
+            def __init__(self, _load_config):
+                pass
+
+            def _get_weights_iterator(
+                self, model_uri, revision, is_unused_weight=None,
+                can_borrow_weight=None,
+            ):
+                calls.append((is_unused_weight, can_borrow_weight))
+                return iter(())
+
+        class OwnedLoader(BorrowLoader):
+            def _get_weights_iterator(
+                self, model_uri, revision, is_unused_weight=None
+            ):
+                calls.append((is_unused_weight, None))
+                return iter(())
+
+        streamer_module = ModuleType("vllm.model_executor.model_loader.runai_streamer_loader")
+        streamer_module.RunaiModelStreamerLoader = (
+            BorrowLoader if loader_takes_borrow else OwnedLoader
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.model_executor.model_loader.runai_streamer_loader",
+            streamer_module,
+        )
+        monkeypatch.setattr(
+            VllmAdapter, "_model_streamer_distributed_enabled", lambda self: False
+        )
+        monkeypatch.setattr(
+            "modelexpress.engines.vllm.adapter._is_speculative_draft",
+            lambda *_args: False,
+        )
+        adapter = VllmAdapter.__new__(VllmAdapter)
+        adapter.load_config = SimpleNamespace(model_loader_extra_config={})
+        adapter.model_config = SimpleNamespace(revision="pinned")
+        adapter.vllm_config = SimpleNamespace()
+        rule = lambda _name: False
+        borrow = lambda _name: True
+        model = SimpleNamespace(can_borrow_checkpoint_weight=borrow)
+        if has_unused_rule:
+            model.is_unused_checkpoint_weight = rule
+
+        adapter.build_model_streamer_weight_iter(str(tmp_path), model=model)
+
+        assert calls == [
+            (rule if has_unused_rule else None, borrow if loader_takes_borrow else None)
+        ]
 
 
 class TestLegacyMtpShardSelection:
@@ -1755,6 +2072,12 @@ def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp", True),
         ("other_engine", "KimiK3LatentMoETailOp", False),
         ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "OtherOp", False),
+        ("vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar", "GemmRsAr", True),
+        ("vllm.models.common.ops.gemm_rs_ar", "GemmRsAr", True),
+        ("other_engine", "GemmRsAr", False),
+        ("vllm.v1.attention.ops.dcp", "MLADCPManager", True),
+        ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace", True),
+        ("other_engine", "DirectCPWorkspace", False),
     ],
 )
 def test_discovery_keeps_exact_k3_collective_state_local(
@@ -1824,6 +2147,59 @@ def test_discovery_keeps_distributed_state_local(
     for tensor in (buffer_t, epochs, rank_data):
         assert (tensor.data_ptr() in registered_ptrs) is not excluded
     assert group.device_communicator.ca_comm.mnnvl_buffer_t is buffer_t
+
+
+def test_discovery_keeps_shared_gemm_rs_ar_local_on_every_holder(
+    mock_accelerator_backend_cls,
+):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    op_cls = type(
+        "GemmRsAr", (), {"__module__": "vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar"}
+    )
+    shared = op_cls()
+    shared.flags = torch.zeros(16, dtype=torch.int32)
+    shared.partial = torch.zeros(8, 4)
+    model = nn.Module()
+    for name in ("mlp", "self_attn", "kda"):
+        child = nn.Module()
+        child.gemm_rs_ar = shared
+        model.add_module(name, child)
+    model.mlp.quant = SimpleNamespace(scale=torch.ones(4))
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert model.mlp.quant.scale.data_ptr() in registered_ptrs
+    assert shared.flags.data_ptr() not in registered_ptrs
+    assert shared.partial.data_ptr() not in registered_ptrs
+    assert not any("gemm_rs_ar" in name for name in registered)
+
+
+def test_discovery_keeps_direct_dcp_workspaces_local(mock_accelerator_backend_cls):
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    base = type("DirectCPWorkspace", (), {"__module__": "vllm.v1.attention.ops.cp_common"})
+    a2a_cls = type("DirectDCPA2AWorkspace", (base,), {"__module__": "vllm.v1.attention.ops.dcp"})
+    a2a = a2a_cls()
+    a2a.received_output = torch.zeros(8, 4)
+    a2a.peer_output_ptrs = torch.tensor([1234, 5678], dtype=torch.int64)
+    a2a.epoch = torch.zeros(1, dtype=torch.int64)
+    manager_cls = type("MLADCPManager", (), {"__module__": "vllm.v1.attention.ops.dcp"})
+    manager = manager_cls()
+    manager.direct_a2a = a2a
+    manager.lse_scratch = torch.zeros(4)
+    attn = nn.Module()
+    attn.dcp_manager = manager
+    attn.quant = SimpleNamespace(scale=torch.ones(4))
+    other = nn.Module()
+    other.workspace = SimpleNamespace(ws=a2a)
+    model = nn.Module()
+    model.add_module("attn", attn)
+    model.add_module("other", other)
+    registered = adapter.discover_tensors(LoadResult(value=model, model=model))
+    registered_ptrs = {t.data_ptr() for t in registered.values()}
+    assert attn.quant.scale.data_ptr() in registered_ptrs
+    for tensor in (a2a.received_output, a2a.peer_output_ptrs, a2a.epoch, manager.lse_scratch):
+        assert tensor.data_ptr() not in registered_ptrs
 
 
 def test_apply_weight_iter_rejects_pairs_left_pending_after_replay():
@@ -1993,7 +2369,7 @@ def test_vllm_context_supplies_artifact_readiness_callback(monkeypatch):
     from modelexpress.engines.vllm import artifacts
 
     _stub_metadata_client(monkeypatch)
-    sys.modules["vllm.distributed"].get_world_group.return_value.local_rank = 0
+    _stub_vllm_world_group(monkeypatch, local_rank=0)
     config = _context_config(load_device="cuda:0")
     config.load_config.model_loader_extra_config = {"modelexpress_artifact_ready_url": "http://127.0.0.1:9007/health"}
     config.parallel_config.master_addr = "head.internal"
